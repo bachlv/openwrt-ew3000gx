@@ -1,0 +1,13 @@
+# Build outputs & local OpenWrt checkouts
+openwrt/
+build/
+out/
+*.bin
+*.img
+*.dtb
+*.tar.gz
+*.tar.zst
+*.xz
+*.log
+__pycache__/
+.DS_Store
