@@ -190,14 +190,18 @@ download_verified() {
     return 0
   fi
   log "Downloading ${filename}..."
-  curl -fL --retry 3 --retry-delay 2 --progress-bar "${BASE_URL}/${filename}" -o "${DL_DIR}/${filename}.tmp"
+  curl -fsSL --retry 3 --retry-delay 2 "${BASE_URL}/${filename}" -o "${DL_DIR}/${filename}.tmp"
   mv -f "${DL_DIR}/${filename}.tmp" "${DL_DIR}/${filename}"
   verify_sha256 "${filename}" || die "SHA-256 verification failed for ${filename}"
   log "Verified SHA-256 for ${filename}"
 }
 
-download_verified "${IB_ARCHIVE}"
-download_verified "${REF_INITRAMFS}"
+download_verified "${IB_ARCHIVE}" &
+PID_DL_IB=$!
+download_verified "${REF_INITRAMFS}" &
+PID_DL_REF=$!
+wait "${PID_DL_IB}" || die "Failed to download or verify ${IB_ARCHIVE}"
+wait "${PID_DL_REF}" || die "Failed to download or verify ${REF_INITRAMFS}"
 
 # ---------------------------------------------------------------------------
 # 2. Extract ImageBuilder & official kernel images (sysupgrade + initramfs)
@@ -424,7 +428,10 @@ for rel in \
   chmod 0644 "${FILES_OVERLAY}/${rel}"
 done
 
-log "Registering Ruijie RG-EW3000GX and RG-EW3000GX PRO profiles in ImageBuilder..."
+log "Generating ImageBuilder .profiles.mk and registering Ruijie RG-EW3000GX / PRO..."
+make -C "${IB_DIR}" .profiles.mk
+[[ -f "${IB_DIR}/.profiles.mk" ]] || die "ImageBuilder failed to generate .profiles.mk"
+
 python3 - "${IB_DIR}" <<'PYEOF'
 import sys
 from pathlib import Path
