@@ -17,8 +17,13 @@ on:
           - all
           - rg-ew3000gx
           - rg-ew3000gx-pro
+      extra_packages:
+        description: 'Space-separated extra OpenWrt packages to include/remove (e.g. "kmod-batman-adv batctl-default")'
+        required: false
+        default: ''
+        type: string
       publish_release:
-        description: 'Create or update a GitHub Release with the built firmware'
+        description: 'Create or update a GitHub Release with the built firmware (stock builds only; skipped when extra_packages is set)'
         required: false
         default: false
         type: boolean
@@ -48,8 +53,10 @@ jobs:
       openwrt_tag: ${{ steps.resolve.outputs.openwrt_tag }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       target_selection: ${{ steps.resolve.outputs.target_selection }}
+      extra_packages: ${{ steps.resolve.outputs.extra_packages }}
       should_build: ${{ steps.resolve.outputs.should_build }}
       should_publish: ${{ steps.resolve.outputs.should_publish }}
+      publish_skipped_reason: ${{ steps.resolve.outputs.publish_skipped_reason }}
     steps:
       - name: Resolve OpenWrt release version and target
         id: resolve
@@ -57,6 +64,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.openwrt_version }}
           INPUT_TARGET: ${{ inputs.target }}
+          INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
@@ -99,11 +107,31 @@ jobs:
               ;;
           esac
 
+          NORMALIZED_EXTRA=""
+          if [ -n "${INPUT_EXTRA_PACKAGES:-}" ]; then
+            RAW_TOKENS=()
+            IFS=$' \t\r\n' read -r -d '' -a RAW_TOKENS < <(printf '%s\0' "${INPUT_EXTRA_PACKAGES}") || true
+            VALID_TOKENS=()
+            if [ "${#RAW_TOKENS[@]}" -gt 0 ]; then
+              for tok in "${RAW_TOKENS[@]}"; do
+                if ! [[ "$tok" =~ ^[+-]?[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+                  echo "ERROR: Invalid package token '${tok}' in extra_packages (allowed: ^[+-]?[A-Za-z0-9][A-Za-z0-9._+-]*$)" >&2
+                  exit 1
+                fi
+                VALID_TOKENS+=("$tok")
+              done
+            fi
+            if [ "${#VALID_TOKENS[@]}" -gt 0 ]; then
+              NORMALIZED_EXTRA="$(IFS=' '; printf '%s' "${VALID_TOKENS[*]}")"
+            fi
+          fi
+
           RELEASE_TAG="openwrt-${TAG}"
-          echo "Resolved OpenWrt release: ${VER} (tag: ${TAG}, release: ${RELEASE_TAG}, target: ${TARGET_SEL})"
+          echo "Resolved OpenWrt release: ${VER} (tag: ${TAG}, release: ${RELEASE_TAG}, target: ${TARGET_SEL}, extra_packages: '${NORMALIZED_EXTRA}')"
 
           SHOULD_BUILD="true"
           SHOULD_PUBLISH="false"
+          PUBLISH_SKIPPED_REASON=""
 
           if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
             if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
@@ -117,7 +145,13 @@ jobs:
           elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             SHOULD_BUILD="true"
             if [ "${INPUT_PUBLISH}" = "true" ]; then
-              SHOULD_PUBLISH="true"
+              if [ -n "${NORMALIZED_EXTRA}" ]; then
+                echo "::warning::Skipping GitHub Release publishing because extra_packages is set ('${NORMALIZED_EXTRA}'). Stock GitHub Releases are kept clean; download your custom firmware from this workflow run's Artifacts."
+                SHOULD_PUBLISH="false"
+                PUBLISH_SKIPPED_REASON="extra_packages"
+              else
+                SHOULD_PUBLISH="true"
+              fi
             fi
           fi
 
@@ -126,8 +160,10 @@ jobs:
             echo "openwrt_tag=${TAG}"
             echo "release_tag=${RELEASE_TAG}"
             echo "target_selection=${TARGET_SEL}"
+            echo "extra_packages=${NORMALIZED_EXTRA}"
             echo "should_build=${SHOULD_BUILD}"
             echo "should_publish=${SHOULD_PUBLISH}"
+            echo "publish_skipped_reason=${PUBLISH_SKIPPED_REASON}"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -139,6 +175,8 @@ jobs:
       OPENWRT_VERSION: ${{ needs.resolve.outputs.openwrt_version }}
       OPENWRT_TAG: ${{ needs.resolve.outputs.openwrt_tag }}
       TARGET_SEL: ${{ needs.resolve.outputs.target_selection }}
+      EXTRA_PACKAGES: ${{ needs.resolve.outputs.extra_packages }}
+      PUBLISH_SKIPPED_REASON: ${{ needs.resolve.outputs.publish_skipped_reason }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -177,6 +215,15 @@ jobs:
             echo "- **Linux Kernel**: \`${LINUX_VERSION}\`"
             echo "- **Official Kernel Vermagic**: \`${KERNEL_VERMAGIC}\` (\`apk add kmod-*\` compatible)"
             echo "- **Target(s)**: \`${TARGET_SEL}\`"
+            if [ -n "${EXTRA_PACKAGES:-}" ]; then
+              echo "- **Extra Packages**: \`${EXTRA_PACKAGES}\` *(custom build — uploaded as workflow artifacts only)*"
+            else
+              echo "- **Packages**: Stock defaults"
+            fi
+            if [ "${PUBLISH_SKIPPED_REASON:-}" = "extra_packages" ]; then
+              echo ""
+              echo "> **Note**: GitHub Release publishing was skipped because \`extra_packages\` is set, keeping stock GitHub Releases untouched. Download the custom firmware from this workflow run's **Artifacts** below."
+            fi
             echo ""
             echo "#### SHA256SUMS"
             echo '```'
@@ -215,7 +262,7 @@ jobs:
           retention-days: 30
 
       - name: Upload combined release bundle
-        if: needs.resolve.outputs.should_publish == 'true'
+        if: needs.resolve.outputs.should_publish == 'true' && needs.resolve.outputs.extra_packages == ''
         uses: actions/upload-artifact@v4
         with:
           name: openwrt-${{ needs.resolve.outputs.openwrt_tag }}-release-bundle
@@ -225,7 +272,7 @@ jobs:
   release:
     name: Publish GitHub Release (${{ needs.resolve.outputs.release_tag }})
     needs: [resolve, build]
-    if: needs.resolve.outputs.should_publish == 'true'
+    if: needs.resolve.outputs.should_publish == 'true' && needs.resolve.outputs.extra_packages == ''
     runs-on: ubuntu-latest
     permissions:
       contents: write

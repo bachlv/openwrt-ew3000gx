@@ -346,7 +346,7 @@ Because stock U-Boot in `FIP` is never modified, you can always repeat [Step 4](
 
 - **Official `apk add kmod-*` vermagic compatibility**: By reusing OpenWrt's official prebuilt `Image`, `Image-initramfs` (`CONFIG_RD_XZ=y`), and signed `.apk` packages while compiling only our board `.dts` → `.dtb` (`cpp` + `dtc`) and wiring board support files, prebuilt CI and Release images preserve the exact upstream kernel vermagic. Installing extra `kmod-*` packages directly from `downloads.openwrt.org` works out of the box with `apk add kmod-*`.
 - **Weekly schedule** (Mondays 04:00 UTC): resolves the newest published stable OpenWrt release (excluding `-rc` pre-releases) and builds + publishes a unified GitHub Release (`openwrt-vXX.YY.Z`) for both models if that release does not exist yet.
-- **Manual run** (`workflow_dispatch`): choose `openwrt_version` (default `latest`, or e.g. `25.12.7` / `v25.12.7`), `target` (`all` [default], `rg-ew3000gx`, or `rg-ew3000gx-pro`), and `publish_release`.
+- **Manual run** (`workflow_dispatch`): choose `openwrt_version` (default `latest`, or e.g. `25.12.7` / `v25.12.7`), `target` (`all` [default], `rg-ew3000gx`, or `rg-ew3000gx-pro`), optional `extra_packages` (space-separated packages to add or `-pkg` to remove), and `publish_release` (stock builds only; automatically skipped when `extra_packages` is set so GitHub Releases remain 100% stock).
 - **Push to `main`**: runs a full verification build for both boards whenever `dts/`, `configs/`, `patches/`, `scripts/`, or the workflow change.
 - **Self-verifying CI**: validates `dumpimage -l` on both initramfs and sysupgrade FIT images, checks board-specific FIT configs (`config@ruijie_ew3000gxi_gsw` vs `config-1`), asserts `CONFIG_RD_XZ=y` and `mediatek,bmt-mtd-overridden-oobsize` inside `kernel-1`, checks XZ CRC32 (`dict=8MiB`) on `initrd-1`, verifies byte-identical DTBs between initramfs and sysupgrade, decompiles the DTB to assert GPIO 39 `GBE_RESET` (no GPIO 54 conflict), NMBM 64-byte OOB, and every MTD partition offset/size/label/read-only flag, verifies board scripts (`01_leds`, `02_network`, `11_fix_wifi_mac`, `platform.sh` with `CI_UBIPART="ubi"`) inside both squashfs and initrd rootfs, checks `CONTROL` / `fwtool` metadata, and verifies the official kernel vermagic and package manifest.
 
@@ -369,6 +369,25 @@ bash scripts/build-imagebuilder.sh --version latest --board all
 ```
 
 Verified outputs are written to `out/` (`*-initramfs-kernel.bin`, `*-squashfs-sysupgrade.bin`, `*.manifest`, and `SHA256SUMS*`).
+
+#### Building with Custom Packages (e.g. 802.11s / `batman-adv` Mesh OTA)
+
+Default builds and GitHub Releases always stay 100% stock. To bake extra OpenWrt packages directly into both `initramfs-kernel.bin` and `squashfs-sysupgrade.bin` (for example, so 802.11s / `batman-adv` mesh nodes retain mesh + roaming packages across `sysupgrade` OTA upgrades):
+
+- **Via GitHub Actions**: open **Actions → Build OpenWrt for Ruijie RG-EW3000GX / PRO → Run workflow**, choose `openwrt_version` and `target`, and enter space-separated package names in **`extra_packages`**, for example:
+  ```text
+  kmod-batman-adv batctl-default luci-proto-batman-adv usteer luci-app-usteer
+  ```
+  *(Prefix a package with `-` to remove a default package, e.g. `-wpad-mbedtls wpad-mesh-mbedtls`.)*
+  Custom `extra_packages` runs upload firmware, `.manifest`, and `SHA256SUMS` as workflow run **Artifacts** and automatically skip GitHub Release publishing so stock Releases are never overwritten.
+
+- **Locally via `scripts/build-imagebuilder.sh`**: pass `--extra-packages` (or set the `EXTRA_PACKAGES` environment variable):
+  ```sh
+  bash scripts/build-imagebuilder.sh \
+    --version latest \
+    --board all \
+    --extra-packages "kmod-batman-adv batctl-default luci-proto-batman-adv usteer luci-app-usteer"
+  ```
 
 #### Option 2: Full-Source Compilation (for Custom Kernel Configs or Upstreaming)
 

@@ -22,9 +22,11 @@ WORK_DIR="${REPO_ROOT}/build/imagebuilder"
 OUT_DIR="${REPO_ROOT}/out"
 SKIP_VERIFY="false"
 
-# Packages matching configs/rg-ew3000gx*.seed (LuCI + HTTPS, full WPA3/802.11r/k/v, SFTP)
+# Default stock packages matching configs/rg-ew3000gx*.seed (LuCI + HTTPS, full WPA3/802.11r/k/v, SFTP)
 # mt76 Wi-Fi packages (kmod-mt7915e, kmod-mt7981-firmware, mt7981-wo-firmware) come from DEVICE_PACKAGES.
-EXTRA_PACKAGES="-wpad-basic-mbedtls wpad-mbedtls luci luci-ssl openssh-sftp-server"
+BASE_PACKAGES="-wpad-basic-mbedtls wpad-mbedtls luci luci-ssl openssh-sftp-server"
+USER_EXTRA_PACKAGES="${EXTRA_PACKAGES:-}"
+CLI_EXTRA_PACKAGES_SET="false"
 
 # Official mediatek/filogic reference board used only to extract:
 # - Image.lzma (from ImageBuilder's prebuilt *-kernel.bin)
@@ -39,12 +41,14 @@ Build OpenWrt firmware for Ruijie RG-EW3000GX / RG-EW3000GX PRO using OpenWrt's
 official prebuilt mediatek/filogic ImageBuilder.
 
 Options:
-  --version <ver>    OpenWrt release version (e.g. 25.12.7, v25.12.7, or "latest") [default: latest]
-  --board <board>    Target board: all | rg-ew3000gx | rg-ew3000gx-pro [default: all]
-  --work-dir <dir>   Working/cache directory [default: <repo>/build/imagebuilder]
-  --out-dir <dir>    Output directory for firmware, manifests, checksums [default: <repo>/out]
-  --skip-verify      Skip post-build image & DTB verification (not recommended)
-  -h, --help         Show this help message
+  --version <ver>           OpenWrt release version (e.g. 25.12.7, v25.12.7, or "latest") [default: latest]
+  --board <board>           Target board: all | rg-ew3000gx | rg-ew3000gx-pro [default: all]
+  --extra-packages <pkgs>   Space-separated extra OpenWrt packages to add or -remove
+                            (also reads EXTRA_PACKAGES env var; CLI flag overrides env var)
+  --work-dir <dir>          Working/cache directory [default: <repo>/build/imagebuilder]
+  --out-dir <dir>           Output directory for firmware, manifests, checksums [default: <repo>/out]
+  --skip-verify             Skip post-build image & DTB verification (not recommended)
+  -h, --help                Show this help message
 EOF
 }
 
@@ -68,6 +72,25 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--board requires a value"
       TARGET_BOARD="$2"
       shift 2
+      ;;
+    --extra-packages)
+      [[ $# -ge 2 ]] || die "--extra-packages requires a value"
+      if [[ "${CLI_EXTRA_PACKAGES_SET}" == "true" ]]; then
+        USER_EXTRA_PACKAGES="${USER_EXTRA_PACKAGES} $2"
+      else
+        USER_EXTRA_PACKAGES="$2"
+        CLI_EXTRA_PACKAGES_SET="true"
+      fi
+      shift 2
+      ;;
+    --extra-packages=*)
+      if [[ "${CLI_EXTRA_PACKAGES_SET}" == "true" ]]; then
+        USER_EXTRA_PACKAGES="${USER_EXTRA_PACKAGES} ${1#*=}"
+      else
+        USER_EXTRA_PACKAGES="${1#*=}"
+        CLI_EXTRA_PACKAGES_SET="true"
+      fi
+      shift
       ;;
     --work-dir)
       [[ $# -ge 2 ]] || die "--work-dir requires a value"
@@ -104,6 +127,29 @@ case "${TARGET_BOARD}" in
     die "Unsupported --board value: ${TARGET_BOARD} (expected: all, rg-ew3000gx, or rg-ew3000gx-pro)"
     ;;
 esac
+
+# Validate and normalize optional user extra packages (never eval/interpolate raw input)
+EXTRA_PACKAGES_NORMALIZED=""
+if [[ -n "${USER_EXTRA_PACKAGES}" ]]; then
+  RAW_EXTRA_TOKENS=()
+  IFS=$' \t\r\n' read -r -d '' -a RAW_EXTRA_TOKENS < <(printf '%s\0' "${USER_EXTRA_PACKAGES}") || true
+  VALIDATED_EXTRA_TOKENS=()
+  if [[ ${#RAW_EXTRA_TOKENS[@]} -gt 0 ]]; then
+    for tok in "${RAW_EXTRA_TOKENS[@]}"; do
+      [[ "${tok}" =~ ^[+-]?[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] \
+        || die "Invalid package token '${tok}' in extra packages (allowed: ^[+-]?[A-Za-z0-9][A-Za-z0-9._+-]*$)"
+      VALIDATED_EXTRA_TOKENS+=("${tok}")
+    done
+  fi
+  if [[ ${#VALIDATED_EXTRA_TOKENS[@]} -gt 0 ]]; then
+    EXTRA_PACKAGES_NORMALIZED="$(IFS=' '; printf '%s' "${VALIDATED_EXTRA_TOKENS[*]}")"
+  fi
+fi
+
+PACKAGES_LIST="${BASE_PACKAGES}"
+if [[ -n "${EXTRA_PACKAGES_NORMALIZED}" ]]; then
+  PACKAGES_LIST="${BASE_PACKAGES} ${EXTRA_PACKAGES_NORMALIZED}"
+fi
 
 # Verify host dependencies up front
 REQUIRED_CMDS=(
@@ -160,7 +206,11 @@ OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 DL_DIR="${WORK_DIR}/downloads/${VER}"
 mkdir -p "${DL_DIR}"
 
-log "Target OpenWrt release: ${VER} (${TAG}), board(s): ${BOARDS[*]}"
+if [[ -n "${EXTRA_PACKAGES_NORMALIZED}" ]]; then
+  log "Target OpenWrt release: ${VER} (${TAG}), board(s): ${BOARDS[*]}, extra packages: ${EXTRA_PACKAGES_NORMALIZED}"
+else
+  log "Target OpenWrt release: ${VER} (${TAG}), board(s): ${BOARDS[*]} (stock packages)"
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Download & verify official OpenWrt ImageBuilder + reference initramfs
@@ -620,7 +670,7 @@ EOF
   log "[${board}] Running official OpenWrt ImageBuilder for PROFILE=${device_id}..."
   make -C "${IB_DIR}" image \
     PROFILE="${device_id}" \
-    PACKAGES="${EXTRA_PACKAGES}" \
+    PACKAGES="${PACKAGES_LIST}" \
     FILES="${FILES_OVERLAY}" \
     BIN_DIR="${bwork}/ib-out"
 
@@ -772,7 +822,7 @@ verify_board() {
     fwtool_meta="$("${fwtool}" -q -i /dev/stdout "${sysup}" | tr -d '\0')"
   fi
 
-  python3 - "${board}" "${vdir}" "${manifest}" "${KERNEL_VERMAGIC}" "${fwtool_meta}" <<'PYEOF'
+  python3 - "${board}" "${vdir}" "${manifest}" "${KERNEL_VERMAGIC}" "${fwtool_meta}" "${EXTRA_PACKAGES_NORMALIZED}" <<'PYEOF'
 import json
 import re
 import subprocess
@@ -784,6 +834,7 @@ vdir = Path(sys.argv[2])
 manifest_path = Path(sys.argv[3])
 expected_vermagic = sys.argv[4]
 fwtool_meta_raw = sys.argv[5]
+extra_packages_raw = sys.argv[6]
 
 device_id = f"ruijie_{board}"
 compat = f"ruijie,{board}"
@@ -929,6 +980,19 @@ for line in manifest_lines:
     if len(parts) == 2:
         pkgs[parts[0].strip()] = parts[1].strip()
 
+extra_tokens = extra_packages_raw.split()
+explicitly_removed = set()
+explicitly_added = set()
+for tok in extra_tokens:
+    if tok.startswith("-"):
+        name = tok[1:]
+        explicitly_removed.add(name)
+        explicitly_added.discard(name)
+    else:
+        name = tok.lstrip("+")
+        explicitly_added.add(name)
+        explicitly_removed.discard(name)
+
 assert "kernel" in pkgs, "manifest missing kernel package"
 assert expected_vermagic in pkgs["kernel"], f"kernel vermagic mismatch: got {pkgs['kernel']}, expected {expected_vermagic}"
 for required_pkg in (
@@ -940,14 +1004,21 @@ for required_pkg in (
     "kmod-mt7981-firmware",
     "mt7981-wo-firmware",
 ):
-    assert required_pkg in pkgs, f"manifest missing required package: {required_pkg}"
-assert "wpad-basic-mbedtls" not in pkgs, "wpad-basic-mbedtls should be replaced by wpad-mbedtls"
+    if required_pkg not in explicitly_removed:
+        assert required_pkg in pkgs, f"manifest missing required package: {required_pkg}"
+if "wpad-basic-mbedtls" not in explicitly_added:
+    assert "wpad-basic-mbedtls" not in pkgs, "wpad-basic-mbedtls should be replaced by wpad-mbedtls"
+
+extra_summary = ""
+if extra_tokens:
+    present_extra = [p for p in sorted(explicitly_added) if p in pkgs]
+    extra_summary = f", extra_packages=({len(present_extra)}/{len(explicitly_added)} direct manifest matches)"
 
 print(
     f"ALL VERIFICATION ASSERTS PASSED for {board}: "
     f"FIT={expected_fit_cfg}, CONFIG_RD_XZ=y, XZ CRC32 8MiB, DTB byte-identical, "
     f"GPIO 39 GBE_RESET, NMBM OOB=64, {len(expected_parts)} MTD partitions exact, "
-    f"board scripts in squashfs+initrd, vermagic={expected_vermagic}."
+    f"board scripts in squashfs+initrd, vermagic={expected_vermagic}{extra_summary}."
 )
 PYEOF
 }
@@ -963,6 +1034,7 @@ OPENWRT_TAG=${TAG}
 OPENWRT_REV=${OPENWRT_REV}
 LINUX_VERSION=${LINUX_VERSION}
 KERNEL_VERMAGIC=${KERNEL_VERMAGIC}
+EXTRA_PACKAGES='${EXTRA_PACKAGES_NORMALIZED}'
 EOF
 
 if [[ "${TARGET_BOARD}" == "all" ]]; then
