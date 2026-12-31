@@ -1,43 +1,63 @@
-# OpenWrt for Ruijie Reyee RG-EW3000GX
+# OpenWrt for Ruijie Reyee RG-EW3000GX & RG-EW3000GX PRO
 
 [![Build OpenWrt](https://github.com/bachlv/openwrt-ew3000gx/actions/workflows/build.yml/badge.svg)](https://github.com/bachlv/openwrt-ew3000gx/actions/workflows/build.yml)
 [![Latest Release](https://img.shields.io/github/v/release/bachlv/openwrt-ew3000gx)](https://github.com/bachlv/openwrt-ew3000gx/releases)
 [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-blue.svg)](LICENSE)
 
-Board support, Device Tree Source (DTS), automated GitHub Actions firmware builds (tracking the latest stable OpenWrt release), and a step-by-step UART flashing guide for the **Ruijie Reyee RG-EW3000GX** (**single-FIP, `ubi @ 0x680000` variant**).
+Official-OpenWrt board support (`openwrt-25.12` / latest stable release), verified Device Tree Sources (DTS), static reference patches, an idempotent anchor-based patcher, automated GitHub Actions firmware builds, and a complete UART flashing & recovery guide for both:
+
+- **Ruijie Reyee RG-EW3000GX** — single-FIP layout (`ubi @ 0x680000`, `size 0x7180000`)
+- **Ruijie Reyee RG-EW3000GX PRO** — dual-FIP / dual-firmware layout (`ubi @ 0x880000`, `size 0x2280000`)
 
 > [!WARNING]
-> **Hardware Compatibility — Read Before Flashing**
+> **Hardware Compatibility — Do NOT Cross-Flash!**
 >
-> This firmware is **ONLY** for the **Ruijie Reyee RG-EW3000GX** hardware revision with a **single `FIP` partition** and **`ubi` starting at `0x680000`** (`size 0x7180000`) on a **Winbond W25N01KV 128 MiB SPI-NAND**.
+> Although both models share the MediaTek MT7981B + MT7531AE platform and Winbond W25N01KV 128 MiB SPI-NAND, their flash partition layouts and RF front-ends are **not** interchangeable:
 >
-> It is **NOT** compatible with:
-> - **RG-EW3000GX PRO** (different PCB / hardware)
-> - **Dual-FIP / dual-firmware** revisions (e.g. `FIP_bak` or `firmware` / `firmware1` layouts)
+> - **`ruijie_rg-ew3000gx`**: ONLY for the standard **RG-EW3000GX** with a **single `FIP`** (`0x380000`), `product_info @ 0x580000`, and `ubi @ 0x680000` (`0x7180000`).
+> - **`ruijie_rg-ew3000gx-pro`**: ONLY for the **RG-EW3000GX PRO** with **dual FIP (`FIP` + `FIP2`)**, `product_info @ 0x780000`, and slot 1 `firmware`/`ubi @ 0x880000` (`0x2280000`), plus `firmware2` and `backup`.
 >
-> Always verify your router's exact partition table over UART before writing anything to flash (see [Verify Partition Layout](#step-3-interrupt-u-boot-and-verify-partition-layout)). Flashing onto an incompatible variant can brick your device.
+> Always verify your exact `mtdparts` layout over UART before writing anything to flash (see [Step 3](#step-3-interrupt-u-boot-verify-partition-layout-and-pro-dual-image-guard)). Flashing the wrong variant can brick your router.
 
 ---
 
-## Hardware Specifications
+## Model Comparison & Hardware Specifications
+
+### Shared Hardware
 
 | Component | Details |
 | --- | --- |
-| **Model** | Ruijie Reyee RG-EW3000GX (single-FIP, `ubi @ 0x680000`) |
 | **SoC** | MediaTek MT7981B (Filogic 820, dual-core ARM Cortex-A53 @ 1.3 GHz) |
-| **Ethernet Switch** | MediaTek MT7531AE (2500base-x CPU port; reset `GPIO 39` `GBE_RESET`, IRQ `GPIO 38`) |
+| **Ethernet Switch** | MediaTek MT7531AE (`2500base-x` CPU port; reset `GPIO 39` `GBE_RESET`, IRQ `GPIO 38`) |
 | **Ethernet Ports** | 5× Gigabit Ethernet (1× WAN + 4× LAN: `wan`, `lan1`–`lan4`) |
 | **RAM** | 256 MiB DDR3 (`0x40000000`, size `0x10000000`) |
 | **Flash** | Winbond W25N01KV 128 MiB SPI-NAND (2048 B page, 128 KiB block, NMBM 64 B OOB) |
-| **Wi-Fi** | AX3000 Wi-Fi 6 (MT7981B + internal FEM MT7976C, 5 external antennas, 2.4 GHz 2×2 + 5 GHz 2×2 160 MHz; open-source `mt76`) |
 | **Buttons** | Reset (`GPIO 1`, active-low), Mesh (`GPIO 0`, active-low) |
 | **LEDs** | Status Green (`GPIO 6`, active-low: boot/running), Status Red (`GPIO 13`, active-low: failsafe/upgrade), Mesh Green (`GPIO 5`, active-low: WAN link/tx/rx) |
 | **UART Serial** | 3.3V TTL, `115200 8N1` (`uart0`) |
-| **MAC Allocation** | Base `ethaddr` read from `product_info` (`mtd4`); WAN = `+0`, LAN = `+1`, 2.4 GHz (`phy0`) = `+2`, 5 GHz (`phy1`) = `+3` |
+| **Wi-Fi Driver** | Open-source `mt76` (`kmod-mt7915e`, `kmod-mt7981-firmware`, `mt7981-wo-firmware`) |
+| **MAC Allocation** | Base `ethaddr` read from `product_info`; WAN = `+0`, LAN = `+1`, 2.4 GHz (`phy0`) = `+2`, 5 GHz (`phy1`) = `+3` |
 
 Example MAC derivation (using RFC 7042 documentation addresses): if `product_info` contains `ethaddr=00:00:5E:00:53:01`, OpenWrt assigns WAN `00:00:5E:00:53:01`, LAN `00:00:5E:00:53:02`, `phy0` (2.4 GHz) `00:00:5E:00:53:03`, and `phy1` (5 GHz) `00:00:5E:00:53:04`.
 
-### MTD Partition Table
+### Key Differences (RG-EW3000GX vs RG-EW3000GX PRO)
+
+| Feature | RG-EW3000GX (Standard) | RG-EW3000GX PRO |
+| --- | --- | --- |
+| **OpenWrt Device Profile** | `ruijie_rg-ew3000gx` | `ruijie_rg-ew3000gx-pro` |
+| **DT Compatible** | `ruijie,rg-ew3000gx` | `ruijie,rg-ew3000gx-pro` |
+| **RF Front-End (Wi-Fi 6 AX3000)** | Internal FEM (`MT7976C`), 5 external antennas | **5× external FEMs** (higher TX power / sensitivity), 5 external antennas |
+| **Bootloader Layout** | Single `FIP` (`0x380000`) | Dual `FIP` (`FIP @ 0x380000`, `FIP2 @ 0x580000`) |
+| **Stock Firmware Slots** | Single `ubi` (`0x680000`) | Dual-image `firmware` + `firmware2` + `backup` |
+| **`product_info` Partition** | `mtd4` @ `0x580000` (512 KiB) | `mtd5` @ `0x780000` (512 KiB) |
+| **OpenWrt `ubi` Partition** | `mtd6` @ `0x680000`, size `0x7180000` (~113.5 MiB) | `mtd7` @ `0x880000`, size `0x2280000` (~34.5 MiB / 35328 KiB) |
+| **U-Boot `u-boot-env` in DTS** | `mtd1` @ `0x100000` | `mtd1` @ `0x100000` (`read-only`) |
+| **FIT Default Configuration** | `config@ruijie_ew3000gxi_gsw` | `config-1` |
+| **Dual-Image U-Boot Guard** | Not needed | Requires `ap_upgrade=0` & `ap_upgrade_max=99999999` in U-Boot env |
+
+### MTD Partition Tables
+
+#### Ruijie RG-EW3000GX (Single-FIP — 7 Partitions)
 
 | MTD | Label | Offset | Size | Flags | Purpose |
 | --- | --- | --- | --- | --- | --- |
@@ -49,31 +69,53 @@ Example MAC derivation (using RFC 7042 documentation addresses): if `product_inf
 | `mtd5` | `kdump` | `0x600000` | `0x080000` (512 KiB) | Read-only | Stock crash dump region |
 | `mtd6` | `ubi` | `0x680000` | `0x7180000` (~113.5 MiB) | Read-write | OpenWrt kernel + rootfs + overlay (UBI) |
 
+#### Ruijie RG-EW3000GX PRO (Dual-FIP / Dual-Firmware — 10 Partitions)
+
+| MTD | Label (OpenWrt) | Stock U-Boot Name | Offset | Size | Flags | Purpose |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mtd0` | `BL2` | `bl2` | `0x000000` | `0x100000` (1 MiB) | Read-only | Stock MediaTek preloader (untouched) |
+| `mtd1` | `u-boot-env` | `u-boot-env` | `0x100000` | `0x080000` (512 KiB) | Read-only | Stock U-Boot environment (set `ap_upgrade_max` in U-Boot) |
+| `mtd2` | `Factory` | `factory` | `0x180000` | `0x200000` (2 MiB) | Read-only | Unique Wi-Fi EEPROM calibration (`0x0`–`0x1000`) |
+| `mtd3` | `FIP` | `fip` | `0x380000` | `0x200000` (2 MiB) | Read-only | Primary ATF BL31 + U-Boot (untouched) |
+| `mtd4` | `FIP2` | `fip2` | `0x580000` | `0x200000` (2 MiB) | Read-only | Secondary ATF BL31 + U-Boot (untouched) |
+| `mtd5` | `product_info` | `product_info` | `0x780000` | `0x080000` (512 KiB) | Read-only | Device metadata & ASCII `ethaddr` MAC |
+| `mtd6` | `kdump` | `kdump` | `0x800000` | `0x080000` (512 KiB) | Read-only | Stock crash dump region |
+| `mtd7` | `ubi` | `firmware` | `0x880000` | `0x2280000` (~34.5 MiB) | Read-write | OpenWrt kernel + rootfs + overlay (UBI slot 1) |
+| `mtd8` | `firmware2` | `firmware2` | `0x2b00000` | `0x2280000` (~34.5 MiB) | Read-only | Stock ReyeeOS slot 2 (preserved read-only) |
+| `mtd9` | `backup` | `backup` | `0x4d80000` | `0x2a80000` (~42.5 MiB) | Read-only | Stock backup region (preserved read-only) |
+
 ---
 
 ## Flashing Guide (Stock ReyeeOS to OpenWrt)
 
-Stock `BL2` and `FIP` (U-Boot) are **never overwritten**. You only need UART serial once for the initial install; all future OpenWrt upgrades work directly via `sysupgrade` or LuCI.
+Stock `BL2` and `FIP` (and `FIP2` / `firmware2` / `backup` on PRO) are **never overwritten**. You only need UART serial once for the initial install; all future OpenWrt upgrades work directly via `sysupgrade` or LuCI.
 
 ### What You Need
 
 - A **3.3V USB-to-TTL UART adapter** (e.g. CP2102, FT232RL, or CH340G set to **3.3V**) and jumper wires
 - An Ethernet cable connecting your PC to one of the router's **LAN** ports (`lan1`–`lan4`)
-- A TFTP server on your PC (e.g. `tftpd64` on Windows, `dnsmasq` / `atftpd` on Linux, or Python TFTP server)
+- A TFTP server on your PC (e.g. `tftpd64` on Windows, `dnsmasq` / `atftpd` on Linux, or a Python TFTP server)
 - Serial terminal software (`screen`, `minicom`, `picocom`, or PuTTY)
 
-### Step 1: Download Prebuilt Firmware
+### Step 1: Download Prebuilt Firmware for Your Exact Model
 
-Download the latest release assets from [GitHub Releases](https://github.com/bachlv/openwrt-ew3000gx/releases) (or from a workflow run in [Actions](https://github.com/bachlv/openwrt-ew3000gx/actions)):
+Download the matching release assets from [GitHub Releases](https://github.com/bachlv/openwrt-ew3000gx/releases) (or from a workflow run in [Actions](https://github.com/bachlv/openwrt-ew3000gx/actions)):
 
-- `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-initramfs-kernel.bin` (RAM-boot image)
-- `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-squashfs-sysupgrade.bin` (permanent flash image)
-- `SHA256SUMS`
+- **Standard RG-EW3000GX**:
+  - `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-initramfs-kernel.bin`
+  - `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-squashfs-sysupgrade.bin`
+  - `SHA256SUMS-rg-ew3000gx` (or `SHA256SUMS`)
+- **RG-EW3000GX PRO**:
+  - `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-pro-initramfs-kernel.bin`
+  - `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-pro-squashfs-sysupgrade.bin`
+  - `SHA256SUMS-rg-ew3000gx-pro` (or `SHA256SUMS`)
 
 Verify checksums before proceeding:
 
 ```sh
-sha256sum -c SHA256SUMS
+sha256sum -c SHA256SUMS-rg-ew3000gx      # for standard RG-EW3000GX
+# or
+sha256sum -c SHA256SUMS-rg-ew3000gx-pro  # for RG-EW3000GX PRO
 ```
 
 ### Step 2: Connect UART Serial
@@ -95,63 +137,92 @@ sha256sum -c SHA256SUMS
    screen /dev/cu.usbserial-* 115200
    ```
 
-### Step 3: Interrupt U-Boot and Verify Partition Layout
+### Step 3: Interrupt U-Boot, Verify Partition Layout, and (PRO) Dual-Image Guard
 
 1. Connect your PC's Ethernet port to a **LAN** port on the router and assign your PC a static IPv4 address:
    - IP address: `192.168.1.2`
    - Netmask: `255.255.255.0` (`/24`)
-2. Start your TFTP server serving the directory that contains `openwrt-*-ruijie_rg-ew3000gx-initramfs-kernel.bin` (for convenience, you may copy/rename it in the TFTP directory to `ew3000gx-initramfs.bin`).
-3. Power on the router while watching the serial console. Interrupt the boot menu / press a key when prompted to drop to the **`MT7981>`** U-Boot prompt.
-4. **Verify your hardware variant before doing anything else**:
+2. Start your TFTP server serving your chosen initramfs image (for convenience, copy/rename it in your TFTP root to `initramfs.bin`).
+3. Power on the router while watching the serial console. Interrupt autoboot / select the U-Boot console option when prompted to drop to the **`MT7981>`** prompt.
+4. **Verify your exact hardware variant before doing anything else**:
    ```text
    MT7981> mtdparts
    MT7981> printenv
    ```
-   Confirm in the U-Boot boot log / `mtdparts` output that:
-   - SPI-NAND is **128 MiB** (e.g. Winbond W25N01KV) with NMBM active
-   - There is a **single `FIP`** partition (`0x380000`, size `0x200000`)
-   - `ubi` starts at **`0x680000`** with size **`0x7180000`**
-   - If your partition layout differs (dual `FIP`, `firmware`/`firmware1`, or different `ubi` offset), **STOP** — do not flash this firmware.
+   Match your output to one of the two supported layouts:
+   - **Standard RG-EW3000GX**: single `FIP` (`0x380000`, 2 MiB), `product_info @ 0x580000`, and `ubi @ 0x680000` (`0x7180000`).
+   - **RG-EW3000GX PRO**: dual FIP (`fip` + `fip2`) and dual firmware:
+     ```text
+     nmbm0:1024k(bl2),512k(u-boot-env),2048k(factory),2048k(fip),2048k(fip2),512k(product_info),512k(kdump),35328k(firmware),35328k(firmware2),43520k(backup)
+     ```
+   - If your router's partition layout does **not** match either table, **STOP** — do not flash either image.
+
+5. **RG-EW3000GX PRO ONLY — Disable Dual-Image Boot-Counter Fallback (`ap_upgrade_max`)**:
+   On the PRO, stock U-Boot runs `ap_upgrade_check` + `mtkboardboot` (`ubi_boot_from_dual_image`). Each reboot increments `ap_upgrade` in `u-boot-env`, and stock ReyeeOS normally resets `ap_upgrade=0` after boot. Because OpenWrt intentionally leaves `u-boot-env` read-only and untouched, U-Boot would eventually exceed `ap_upgrade_max` and fall back to stock ReyeeOS in `firmware2`.
+
+   Prevent fallback once from the `MT7981>` prompt (PRO only):
+   ```text
+   MT7981> setenv ap_upgrade 0
+   MT7981> setenv ap_upgrade_max 99999999
+   MT7981> saveenv
+   MT7981> printenv ap_upgrade ap_upgrade_max
+   ```
+   *(You can optionally test `bootcmd` / `mtkboardboot` behavior after flashing, and `firmware2` remains untouched as a read-only stock fallback if you ever lower `ap_upgrade_max` again.)*
 
 ### Step 4: RAM-Boot OpenWrt Initramfs (Zero Flash Writes)
 
-From the `MT7981>` prompt, set the network addresses and load the initramfs image purely into RAM:
+From the `MT7981>` prompt, load the matching initramfs image purely into RAM:
 
 ```text
 MT7981> setenv ipaddr 192.168.1.1
 MT7981> setenv serverip 192.168.1.2
-MT7981> tftpboot 0x46000000 ew3000gx-initramfs.bin
+MT7981> tftpboot 0x46000000 initramfs.bin
 MT7981> bootm 0x46000000
 ```
 
-OpenWrt will boot from RAM in ~20 seconds without modifying your flash. Verify the partition layout from the serial console or SSH (`ssh root@192.168.1.1`):
+OpenWrt boots from RAM in ~20 seconds without writing to flash. Verify the MTD table from serial or SSH (`ssh root@192.168.1.1`):
 
 ```sh
 cat /proc/mtd
 ```
 
-Expected output:
+- **Expected on Standard RG-EW3000GX**:
+  ```text
+  dev:    size   erasesize  name
+  mtd0: 00100000 00020000 "BL2"
+  mtd1: 00080000 00020000 "u-boot-env"
+  mtd2: 00200000 00020000 "Factory"
+  mtd3: 00200000 00020000 "FIP"
+  mtd4: 00080000 00020000 "product_info"
+  mtd5: 00080000 00020000 "kdump"
+  mtd6: 07180000 00020000 "ubi"
+  ```
+- **Expected on RG-EW3000GX PRO**:
+  ```text
+  dev:    size   erasesize  name
+  mtd0: 00100000 00020000 "BL2"
+  mtd1: 00080000 00020000 "u-boot-env"
+  mtd2: 00200000 00020000 "Factory"
+  mtd3: 00200000 00020000 "FIP"
+  mtd4: 00200000 00020000 "FIP2"
+  mtd5: 00080000 00020000 "product_info"
+  mtd6: 00080000 00020000 "kdump"
+  mtd7: 02280000 00020000 "ubi"
+  mtd8: 02280000 00020000 "firmware2"
+  mtd9: 02a80000 00020000 "backup"
+  ```
 
-```text
-dev:    size   erasesize  name
-mtd0: 00100000 00020000 "BL2"
-mtd1: 00080000 00020000 "u-boot-env"
-mtd2: 00200000 00020000 "Factory"
-mtd3: 00200000 00020000 "FIP"
-mtd4: 00080000 00020000 "product_info"
-mtd5: 00080000 00020000 "kdump"
-mtd6: 07180000 00020000 "ubi"
-```
-
-Also verify `dmesg | grep -iE 'nmbm|mt7531|mt798x'` shows NMBM attached cleanly, the MT7531 switch initialized without GPIO conflicts, and Wi-Fi (`mt798x-wmac`) probed cleanly.
+Also check `dmesg | grep -iE 'nmbm|mt7531|mt798x'` to confirm NMBM attached cleanly, the MT7531 switch initialized with zero GPIO conflicts, and Wi-Fi (`mt798x-wmac`) probed cleanly.
 
 ### Step 5: Mandatory Full Stock Flash Backup (Before Flashing!)
 
 > [!IMPORTANT]
-> **Back up EVERY partition (`mtd0` through `mtd6`) to your PC before running `sysupgrade`.**
-> `mtd2` (`Factory`) contains your unit's unique Wi-Fi RF calibration EEPROM, and `mtd4` (`product_info`) contains your unit's MAC address. They cannot be recreated from another router.
+> **Back up EVERY MTD partition to your PC before running `sysupgrade`.**
+> `Factory` (`mtd2`) holds your router's unique Wi-Fi RF calibration EEPROM, and `product_info` (`mtd4` on standard / `mtd5` on PRO) holds your unit's MAC address and serial metadata. They cannot be recreated from another device.
 
-Run on your **PC** (while the router is running the RAM-booted initramfs at `192.168.1.1`):
+Run the matching backup loop on your **PC** while the router is running the RAM-booted initramfs at `192.168.1.1`:
+
+#### Standard RG-EW3000GX (`mtd0`–`mtd6`)
 
 ```sh
 mkdir -p ew3000gx-stock-backup && cd ew3000gx-stock-backup
@@ -174,15 +245,41 @@ ls -lh *.bin
 sha256sum *.bin > SHA256SUMS.backup
 ```
 
-Verify that every file is non-empty and matches the expected size (`mtd0` = 1 MiB, `mtd1` = 512 KiB, `mtd2` = 2 MiB, `mtd3` = 2 MiB, `mtd4` = 512 KiB, `mtd5` = 512 KiB, `mtd6` = ~113.5 MiB), and keep this backup in a safe place off the router.
+#### RG-EW3000GX PRO (`mtd0`–`mtd9`)
+
+```sh
+mkdir -p ew3000gx-pro-stock-backup && cd ew3000gx-pro-stock-backup
+
+for entry in \
+  "mtd0:bl2" \
+  "mtd1:u-boot-env" \
+  "mtd2:factory" \
+  "mtd3:fip" \
+  "mtd4:fip2" \
+  "mtd5:product_info" \
+  "mtd6:kdump" \
+  "mtd7:firmware" \
+  "mtd8:firmware2" \
+  "mtd9:backup"; do
+  dev="${entry%%:*}"
+  name="${entry##*:}"
+  echo "Backing up /dev/${dev} (${name})..."
+  ssh root@192.168.1.1 "cat /dev/${dev}ro" > "${dev}-${name}.bin"
+done
+
+ls -lh *.bin
+sha256sum *.bin > SHA256SUMS.backup
+```
+
+Confirm every `.bin` file is non-empty and matches its partition size from `/proc/mtd`, and store this backup safely off the router.
 
 ### Step 6: Permanently Flash OpenWrt (`sysupgrade`)
 
-Copy the `squashfs-sysupgrade.bin` image to `/tmp/` on the router and flash it:
+Copy the matching `squashfs-sysupgrade.bin` image to `/tmp/` on the router and flash it:
 
 ```sh
-# On your PC:
-scp -O openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-squashfs-sysupgrade.bin \
+# On your PC (use the image matching your exact model!):
+scp -O openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx*-squashfs-sysupgrade.bin \
   root@192.168.1.1:/tmp/sysupgrade.bin
 
 # On the router (via SSH or serial):
@@ -192,18 +289,18 @@ sysupgrade -n /tmp/sysupgrade.bin
 
 *(Alternatively, open `https://192.168.1.1` in your browser while in initramfs and flash via **System → Backup / Flash Firmware → Flash image**, unchecking "Keep settings".)*
 
-The router will write OpenWrt to `ubi` (`mtd6`), leave stock `BL2`, `u-boot-env`, `Factory`, `FIP`, `product_info`, and `kdump` untouched, and reboot into permanent OpenWrt.
+`sysupgrade` validates the board compatible string (`ruijie,rg-ew3000gx` or `ruijie,rg-ew3000gx-pro`) before writing to `CI_UBIPART="ubi"` (`mtd6` on standard, `mtd7` on PRO), leaving all bootloader, calibration, and (on PRO) `firmware2`/`backup` partitions untouched. On reboot, stock U-Boot (`mtkboardboot` on PRO) boots OpenWrt directly from flash.
 
-Once installed, you can disconnect UART and reassemble the case. All future OpenWrt upgrades use normal `sysupgrade` or LuCI.
+Once verified, disconnect UART and reassemble the enclosure. Future OpenWrt upgrades use normal `sysupgrade` or LuCI.
 
 ### Step 7: Post-Flash First-Boot Setup
 
-1. Change your PC's Ethernet interface back to **DHCP** (automatic IP).
+1. Switch your PC's Ethernet interface back to **DHCP** (automatic IP).
 2. Connect to LuCI at **`https://192.168.1.1`** (accept the self-signed HTTPS certificate) or via `ssh root@192.168.1.1`.
 3. **Set a strong `root` password** immediately (**System → Administration**, or `passwd` over SSH).
 4. **Configure Wi-Fi Country Code before enabling Wi-Fi**:
    - Go to **Network → Wireless** → Edit each radio (`radio0` 2.4 GHz and `radio1` 5 GHz) → **Advanced Settings → Country Code** → select your country.
-   - Setting the country code is required before enabling 5 GHz high-power, 160 MHz width, or DFS channels.
+   - Setting the country code is required before enabling 5 GHz high-power, 160 MHz channel width, or DFS channels.
    - Configure your SSID, select **WPA2-PSK/WPA3-SAE Mixed Mode** (or **WPA3-SAE**), set a passphrase, and enable both radios.
 
 ### Step 8: Recovery, Failsafe Mode, and Restoring Stock ReyeeOS
@@ -211,25 +308,33 @@ Once installed, you can disconnect UART and reassemble the case. All future Open
 #### OpenWrt Failsafe Mode
 If you lock yourself out of OpenWrt configuration:
 1. Set your PC static IP to `192.168.1.2/24` on a LAN port.
-2. Power on the router and press the **Reset** button repeatedly as soon as the status LED starts blinking rapidly (or press `f` + `Enter` on UART when prompted).
+2. Power on the router and press the **Reset** button repeatedly as soon as the status LED blinks rapidly (or press `f` + `Enter` on UART when prompted).
 3. SSH into `root@192.168.1.1` (no password in failsafe), then run `mount_root` to repair config or `firstboot -y && reboot` to reset to defaults.
 
 #### Re-booting Initramfs Over UART/TFTP
 Because stock U-Boot in `FIP` is never modified, you can always repeat [Step 4](#step-4-ram-boot-openwrt-initramfs-zero-flash-writes) to TFTP-boot OpenWrt initramfs and re-flash `sysupgrade.bin`.
 
 #### Restoring Stock ReyeeOS from Backup
-1. RAM-boot OpenWrt initramfs using [Step 4](#step-4-ram-boot-openwrt-initramfs-zero-flash-writes).
-2. Transfer your backed-up `mtd6-ubi.bin` to the router (note: `/tmp` is in RAM, and the router has 256 MiB RAM, so streaming directly over SSH avoids running out of tmpfs):
-   ```sh
-   # On your PC — verify your backup checksum first:
-   sha256sum -c SHA256SUMS.backup
+1. RAM-boot the matching OpenWrt initramfs using [Step 4](#step-4-ram-boot-openwrt-initramfs-zero-flash-writes).
+2. Stream your backed-up stock UBI image directly to flash over SSH (avoids filling the 256 MiB RAM tmpfs):
 
-   # Detach UBI on mtd6, then stream stock mtd6-ubi.bin directly to flash:
-   ssh root@192.168.1.1 "ubidetach -m 6 2>/dev/null || true; mtd erase ubi"
-   cat mtd6-ubi.bin | ssh root@192.168.1.1 "mtd write - ubi"
-   ssh root@192.168.1.1 "reboot"
-   ```
-   Do **not** write `BL2`, `Factory`, `FIP`, or `product_info` unless they were damaged; stock `BL2`/`FIP` are already intact.
+   - **Standard RG-EW3000GX (`mtd6`)**:
+     ```sh
+     sha256sum -c SHA256SUMS.backup
+     ssh root@192.168.1.1 "ubidetach -m 6 2>/dev/null || true; mtd erase ubi"
+     cat mtd6-ubi.bin | ssh root@192.168.1.1 "mtd write - ubi"
+     ssh root@192.168.1.1 "reboot"
+     ```
+   - **RG-EW3000GX PRO (`mtd7`)**:
+     ```sh
+     sha256sum -c SHA256SUMS.backup
+     ssh root@192.168.1.1 "ubidetach -m 7 2>/dev/null || true; mtd erase ubi"
+     cat mtd7-firmware.bin | ssh root@192.168.1.1 "mtd write - ubi"
+     ssh root@192.168.1.1 "reboot"
+     ```
+     *(On PRO, `firmware2` in `mtd8` also still contains stock ReyeeOS untouched. After restoring stock firmware to `mtd7`, you may optionally restore the default `ap_upgrade_max` value in U-Boot if desired.)*
+
+   Do **not** write `BL2`, `Factory`, `FIP`, `FIP2`, or `product_info` unless they were damaged; stock bootloaders and calibration remain intact.
 
 ---
 
@@ -237,19 +342,21 @@ Because stock U-Boot in `FIP` is never modified, you can always repeat [Step 4](
 
 ### GitHub Actions Workflow
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) automatically builds and verifies firmware against the latest stable OpenWrt release tag:
+[`.github/workflows/build.yml`](.github/workflows/build.yml) builds and verifies firmware for **both** `rg-ew3000gx` and `rg-ew3000gx-pro` against official stable OpenWrt releases (`openwrt-25.12` / latest `vX.Y.Z` tag):
 
-- **Weekly schedule** (Mondays 04:00 UTC): resolves the newest stable OpenWrt tag (excluding `-rc` pre-releases) and builds + publishes a GitHub Release (`openwrt-vXX.YY.Z`) only if that release does not exist yet.
-- **Manual run** (`workflow_dispatch`): choose `openwrt_version` (default `latest`, or a specific tag/branch like `v25.12.7`) and toggle `publish_release`.
-- **Push to `main`**: runs a verification build and uploads workflow artifacts whenever `dts/`, `scripts/`, `config.seed`, or the workflow change.
-- **Self-verifying CI**: after compiling, the workflow checks `dumpimage -l`, verifies `CONFIG_RD_XZ=y` inside `kernel-1`, verifies XZ magic bytes on `initrd-1`, decompiles the embedded DTB to assert GPIO 39 `GBE_RESET`, `mediatek,bmt-mtd-overridden-oobsize = <64>`, and `ubi @ 0x680000`, and publishes `SHA256SUMS`.
+- **Weekly schedule** (Mondays 04:00 UTC): resolves the newest stable OpenWrt release tag (excluding `-rc` pre-releases) and builds + publishes a unified GitHub Release (`openwrt-vXX.YY.Z`) for both models if that release does not exist yet.
+- **Manual run** (`workflow_dispatch`): choose `openwrt_version` (default `latest`, or e.g. `v25.12.7`), `target` (`all` [default], `rg-ew3000gx`, or `rg-ew3000gx-pro`), and `publish_release`.
+- **Push to `main`**: runs a parallel matrix verification build for both boards whenever `dts/`, `configs/`, `patches/`, `scripts/`, or the workflow change.
+- **Self-verifying CI**: each matrix job validates `dumpimage -l`, checks board-specific FIT config (`config@ruijie_ew3000gxi_gsw` vs `config-1`), asserts `CONFIG_RD_XZ=y` inside `kernel-1`, checks XZ magic bytes on `initrd-1`, verifies byte-identical DTBs between initramfs and sysupgrade, and decompiles the DTB to assert GPIO 39 `GBE_RESET`, NMBM 64-byte OOB, and every critical MTD partition offset/size.
 
 > [!NOTE]
-> **Kernel Vermagic Note**: Firmware built from source by GitHub Actions (or locally) has a build-specific kernel vermagic, so installing additional `kmod-*` packages from upstream `downloads.openwrt.org` will fail vermagic checks. To include extra kernel modules, add them to [`config.seed`](config.seed) and rebuild. (If you require 100% upstream `kmod-*` repository vermagic compatibility, assemble the sysupgrade image using the official OpenWrt `mediatek/filogic` ImageBuilder with the compiled `mt7981b-ruijie-rg-ew3000gx.dtb` and patched base-files overlay.)
+> **Kernel Vermagic Note**: Source-built firmware from GitHub Actions (or local full builds) has a build-specific kernel vermagic, so installing additional `kmod-*` packages from upstream `downloads.openwrt.org` will fail vermagic checks. Add extra `kmod-*` packages to [`configs/rg-ew3000gx.seed`](configs/rg-ew3000gx.seed) / [`configs/rg-ew3000gx-pro.seed`](configs/rg-ew3000gx-pro.seed) and rebuild. (For 100% upstream `kmod-*` repository vermagic compatibility, assemble the sysupgrade image using the official OpenWrt `mediatek/filogic` ImageBuilder with the compiled DTB and patched `base-files` overlay.)
 
 ### Building Locally
 
-Prerequisites: a Linux x86_64 host with standard [OpenWrt build dependencies](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem) and Python 3.
+Prerequisites: a Linux `x86_64` host with standard [OpenWrt build dependencies](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem) and Python 3.
+
+#### Method A: Anchor-Based Apply Script (Recommended — works across `v25.12.7`, `openwrt-25.12`, and `main`)
 
 ```sh
 git clone https://github.com/bachlv/openwrt-ew3000gx.git
@@ -264,36 +371,56 @@ cd openwrt
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 
-# Apply DTS and board integration (idempotent, anchor-based)
-python3 ../scripts/apply-board.py .
+# Apply board support for both models (or pass --board rg-ew3000gx / --board rg-ew3000gx-pro)
+python3 ../scripts/apply-board.py . --board all
 
-# Configure and build
-cp ../config.seed .config
+# Choose your target seed:
+#   ../configs/rg-ew3000gx.seed      (standard RG-EW3000GX)
+#   ../configs/rg-ew3000gx-pro.seed  (RG-EW3000GX PRO)
+cp ../configs/rg-ew3000gx-pro.seed .config
 make defconfig
 make download -j8
 make -j"$(nproc)"
 ```
 
-Built images will be in `openwrt/bin/targets/mediatek/filogic/`:
+#### Method B: Static Reference Patches (Pinned to OpenWrt `v25.12.7`)
+
+Static unified diffs against official OpenWrt `v25.12.7` are also provided in [`patches/`](patches/) for auditing or direct `git apply`:
+
+```sh
+git clone --depth 1 --branch v25.12.7 https://github.com/openwrt/openwrt.git openwrt
+cd openwrt
+
+# Copy DTS file(s) and apply the matching static patch:
+cp ../dts/mt7981b-ruijie-rg-ew3000gx*.dts target/linux/mediatek/dts/
+git apply ../patches/openwrt-25.12.7-ruijie-rg-ew3000gx-all.patch
+# (Or apply single-board patches: openwrt-25.12.7-ruijie-rg-ew3000gx.patch / openwrt-25.12.7-ruijie-rg-ew3000gx-pro.patch)
+```
+
+Built images appear in `openwrt/bin/targets/mediatek/filogic/`:
 - `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-initramfs-kernel.bin`
 - `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-squashfs-sysupgrade.bin`
-- `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx.manifest`
+- `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-pro-initramfs-kernel.bin`
+- `openwrt-*-mediatek-filogic-ruijie_rg-ew3000gx-pro-squashfs-sysupgrade.bin`
 
 ---
 
 ## Technical Notes
 
-Key hardware-verified fixes included in [`dts/mt7981b-ruijie-rg-ew3000gx.dts`](dts/mt7981b-ruijie-rg-ew3000gx.dts), [`scripts/apply-board.py`](scripts/apply-board.py), and [`config.seed`](config.seed):
+Key hardware-verified fixes shared across [`dts/`](dts/), [`scripts/apply-board.py`](scripts/apply-board.py), [`patches/`](patches/), and [`configs/`](configs/):
 
 1. **MT7531 Switch Reset GPIO 39 (`GBE_RESET`) instead of GPIO 54 (`WF_HB8`)**:
-   In Linux 6.12+, `mt7981b.dtsi` assigns `pinctrl-0 = <&wifi_dbdc_pins>` (`wf0_mode1`, pins 40–56 including pin 54 = `WF_HB8`) to `wifi@18000000`. Assigning GPIO 54 to `switch@1f` triggers a `pinctrl_moore` pin conflict and causes `mt798x-wmac` to time out or panic on probe. Stock U-Boot's FDT uses `reset-gpios = <&pio 39 GPIO_ACTIVE_HIGH>` (`0x27`, `GBE_RESET`), matching upstream MT7981B + MT7531 OpenWrt boards and freeing pin 54 for Wi-Fi.
+   In Linux 6.12+, `mt7981b.dtsi` assigns `pinctrl-0 = <&wifi_dbdc_pins>` (`wf0_mode1`, pins 40–56 including pin 54 = `WF_HB8`) to `wifi@18000000`. Assigning GPIO 54 to `switch@1f` causes a `pinctrl_moore` conflict and breaks `mt798x-wmac` probe. Both standard and PRO stock U-Boot FDTs use `reset-gpios = <&pio 39 GPIO_ACTIVE_HIGH>` (`0x27`, `GBE_RESET`), eliminating the conflict cleanly.
 2. **NMBM 64-Byte OOB Override (`mediatek,bmt-mtd-overridden-oobsize = <64>`)**:
-   The Winbond W25N01KV SPI-NAND exposes 96-byte OOB to Linux, whereas stock MediaTek U-Boot initializes its NMBM mapping table using a 64-byte spare size. Setting `mediatek,nmbm;` and `mediatek,bmt-mtd-overridden-oobsize = <64>;` ensures Linux attaches cleanly to stock NMBM without geometry mismatch.
-3. **Separate XZ-Compressed Initramfs (`CONFIG_RD_XZ=y`)**:
-   MediaTek Filogic FIT images package a separate `initrd-1` ramdisk node. Setting `CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y` and `CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y` in `config.seed` compresses `initrd-1` with `xz --check=crc32` and enables `CONFIG_RD_XZ=y` in the initramfs kernel so `bootm 0x46000000` boots cleanly.
-4. **FIT Configuration Name (`config@ruijie_ew3000gxi_gsw`)**:
-   Defined via `DEVICE_DTS_CONFIG := config@ruijie_ew3000gxi_gsw` in `filogic.mk` to match stock Ruijie U-Boot expectations.
-5. **No `/etc/fw_env.config`**:
+   The Winbond W25N01KV SPI-NAND exposes 96-byte OOB to Linux, whereas stock MediaTek U-Boot initializes NMBM with a 64-byte spare size. Setting `mediatek,nmbm;` and `mediatek,bmt-mtd-overridden-oobsize = <64>;` ensures Linux attaches cleanly to stock NMBM without geometry mismatch.
+3. **PRO `ubi` Partition Label (`partition@880000`) & `CI_UBIPART="ubi"`**:
+   Stock PRO U-Boot calls the primary firmware slot `firmware` (`0x880000`, `0x2280000`). Labeling it `ubi` in the OpenWrt DTS triggers OpenWrt's UBI auto-attach instead of `mtdsplit_fit`, while `CI_UBIPART="ubi"` in `platform.sh` targets slot 1 cleanly during `sysupgrade`. All other partitions (`BL2`, `u-boot-env`, `Factory`, `FIP`, `FIP2`, `product_info`, `kdump`, `firmware2`, `backup`) are marked `read-only` in the PRO DTS for maximum safety.
+4. **Separate XZ-Compressed Initramfs (`CONFIG_RD_XZ=y`)**:
+   MediaTek Filogic FIT images package a separate `initrd-1` ramdisk node. Setting `CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y` and `CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y` compresses `initrd-1` with XZ (`--check=crc32`) and enables `CONFIG_RD_XZ=y` in the initramfs kernel so `bootm 0x46000000` boots reliably.
+5. **Board-Specific FIT Configuration Names**:
+   - Standard `rg-ew3000gx` sets `DEVICE_DTS_CONFIG := config@ruijie_ew3000gxi_gsw` matching its stock U-Boot FIT config expectation.
+   - `rg-ew3000gx-pro` uses the standard OpenWrt default `config-1`, verified live with stock PRO U-Boot `mtkboardboot` and `bootm 0x46000000`.
+6. **No `/etc/fw_env.config`**:
    `/etc/fw_env.config` is intentionally omitted so OpenWrt's `99_fwenv-store-ethaddr.sh` does not modify stock `u-boot-env`. Any benign preinit log line (`Cannot parse config file /etc/fw_env.config`) is harmless.
 
 ---
@@ -302,14 +429,23 @@ Key hardware-verified fixes included in [`dts/mt7981b-ruijie-rg-ew3000gx.dts`](d
 
 ```text
 .
-├── .github/workflows/build.yml       # Automated OpenWrt build, verification & release workflow
-├── dts/mt7981b-ruijie-rg-ew3000gx.dts # Verified Linux/OpenWrt Device Tree Source
-├── scripts/apply-board.py            # Resilient, idempotent OpenWrt board patcher
-├── config.seed                       # OpenWrt build configuration (LuCI+TLS, WPA3, mt76, XZ initramfs)
-├── LICENSE                           # GPL-2.0-only
-└── README.md                         # Hardware specs, flashing guide & technical notes
+├── .github/workflows/build.yml                        # Matrix CI build, verification & release workflow
+├── configs/
+│   ├── rg-ew3000gx.seed                               # OpenWrt config seed for RG-EW3000GX
+│   └── rg-ew3000gx-pro.seed                           # OpenWrt config seed for RG-EW3000GX PRO
+├── dts/
+│   ├── mt7981b-ruijie-rg-ew3000gx.dts                 # Verified DTS for RG-EW3000GX (single-FIP, ubi @ 0x680000)
+│   └── mt7981b-ruijie-rg-ew3000gx-pro.dts             # Verified DTS for RG-EW3000GX PRO (dual-FIP, ubi @ 0x880000)
+├── patches/
+│   ├── openwrt-25.12.7-ruijie-rg-ew3000gx.patch       # Static reference patch for RG-EW3000GX (OpenWrt v25.12.7)
+│   ├── openwrt-25.12.7-ruijie-rg-ew3000gx-pro.patch   # Static reference patch for RG-EW3000GX PRO (OpenWrt v25.12.7)
+│   └── openwrt-25.12.7-ruijie-rg-ew3000gx-all.patch   # Combined static reference patch for both models (OpenWrt v25.12.7)
+├── scripts/
+│   └── apply-board.py                                 # Resilient, idempotent OpenWrt board patcher (--board all|rg-ew3000gx|rg-ew3000gx-pro)
+├── LICENSE                                            # GPL-2.0-only
+└── README.md                                          # Hardware specs, flashing & recovery guide, technical notes
 ```
 
 ## License
 
-Licensed under the [GNU General Public License v2.0 only](LICENSE) (`GPL-2.0-only`). The DTS file is dual-licensed `(GPL-2.0 OR MIT)` matching upstream OpenWrt / Linux kernel conventions.
+Licensed under the [GNU General Public License v2.0 only](LICENSE) (`GPL-2.0-only`). The DTS files are dual-licensed `(GPL-2.0 OR MIT)` matching upstream OpenWrt / Linux kernel conventions.

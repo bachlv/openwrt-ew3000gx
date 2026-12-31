@@ -1,0 +1,88 @@
+diff --git a/target/linux/mediatek/filogic/base-files/etc/board.d/01_leds b/target/linux/mediatek/filogic/base-files/etc/board.d/01_leds
+index f5c63da..8c50640 100644
+--- a/target/linux/mediatek/filogic/base-files/etc/board.d/01_leds
++++ b/target/linux/mediatek/filogic/base-files/etc/board.d/01_leds
+@@ -386,6 +386,9 @@ zyxel,wx5600-t0-ubootmod)
+ 	ucidef_set_led_netdev "lan2" "LAN2" "mdio-bus:05:green:lan" "lan2" "link tx rx"
+ 	ucidef_set_led_netdev "wlan5" "wlan5" "green:wlan-0" "phy1-ap0" "link tx rx"
+ 	;;
++ruijie,rg-ew3000gx-pro)
++	ucidef_set_led_netdev "wan" "WAN" "green:mesh" "wan" "link tx rx"
++	;;
+ esac
+ 
+ board_config_flush
+diff --git a/target/linux/mediatek/filogic/base-files/etc/board.d/02_network b/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
+index e5a6a32..88ba7c0 100644
+--- a/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
++++ b/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
+@@ -234,6 +234,9 @@ mediatek_setup_interfaces()
+ 	zyxel,wx5600-t0-ubootmod)
+ 		ucidef_set_interface_lan "lan1 lan2"
+ 		;;
++	ruijie,rg-ew3000gx-pro)
++		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" wan
++		;;
+ 	*)
+ 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" wan
+ 		;;
+@@ -338,6 +341,7 @@ mediatek_setup_macs()
+ 		wan_mac=$(macaddr_add "$lan_mac" 1)
+ 		label_mac=$wan_mac
+ 		;;
++	ruijie,rg-ew3000gx-pro|\
+ 	ruijie,rg-x60-pro)
+ 		label_mac=$(mtd_get_mac_ascii product_info ethaddr)
+ 		wan_mac=$label_mac
+diff --git a/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac b/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+index 730d674..4d533ca 100644
+--- a/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
++++ b/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+@@ -265,6 +265,7 @@ case "$board" in
+ 		addr=$(mtd_get_mac_binary "Factory" 0x4)
+ 		[ "$PHYNBR" = "1" ] && macaddr_add $addr 1 > /sys${DEVPATH}/macaddress
+ 		;;
++	ruijie,rg-ew3000gx-pro|\
+ 	ruijie,rg-x60-pro)
+ 		addr=$(mtd_get_mac_ascii product_info ethaddr)
+ 		[ "$PHYNBR" = "0" ] && macaddr_add $addr 2 > /sys${DEVPATH}/macaddress
+diff --git a/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh b/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
+index 52432df..03449f6 100644
+--- a/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
++++ b/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
+@@ -238,7 +238,8 @@ platform_do_upgrade() {
+ 	huasifei,wh3000-pro-nand|\
+ 	huasifei,wh3000r-nand|\
+ 	jiorouter,ax6000-jidu6101|\
+-	jiorouter,ax6000-jidu6j01)
++	jiorouter,ax6000-jidu6j01|\
++	ruijie,rg-ew3000gx-pro)
+ 		CI_UBIPART="ubi"
+ 		nand_do_upgrade "$1"
+ 		;;
+diff --git a/target/linux/mediatek/image/filogic.mk b/target/linux/mediatek/image/filogic.mk
+index a1027bf..6a8c215 100644
+--- a/target/linux/mediatek/image/filogic.mk
++++ b/target/linux/mediatek/image/filogic.mk
+@@ -3081,6 +3081,21 @@ define Device/routerich_be7200
+ endef
+ TARGET_DEVICES += routerich_be7200
+ 
++define Device/ruijie_rg-ew3000gx-pro
++  DEVICE_VENDOR := Ruijie
++  DEVICE_MODEL := RG-EW3000GX PRO
++  DEVICE_DTS := mt7981b-ruijie-rg-ew3000gx-pro
++  DEVICE_DTS_DIR := ../dts
++  UBINIZE_OPTS := -E 5
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  IMAGE_SIZE := 35328k
++  KERNEL_IN_UBI := 1
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
++endef
++TARGET_DEVICES += ruijie_rg-ew3000gx-pro
++
+ define Device/ruijie_rg-x60-pro
+   DEVICE_VENDOR := Ruijie
+   DEVICE_MODEL := RG-X60 Pro
