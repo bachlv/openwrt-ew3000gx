@@ -864,7 +864,10 @@ def extract_dts_node(text: str, node_name: str) -> str:
     return text[start : i - 1]
 
 dts = (vdir / "decompiled.dts").read_text(encoding="utf-8")
-assert f'compatible = "{compat}\\0mediatek,mt7981";' in dts, "Bad compatible string in DTB"
+assert (
+    f'compatible = "{compat}\\0mediatek,mt7981";' in dts
+    or f'compatible = "{compat}", "mediatek,mt7981";' in dts
+), "Bad compatible string in DTB"
 assert f'model = "{expected_model}";' in dts, "Bad model string in DTB"
 
 sw_block = extract_dts_node(dts, "switch@1f")
