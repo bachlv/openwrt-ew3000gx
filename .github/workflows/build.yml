@@ -18,12 +18,12 @@ on:
           - rg-ew3000gx
           - rg-ew3000gx-pro
       extra_packages:
-        description: 'Space-separated extra OpenWrt packages to include/remove (e.g. "kmod-batman-adv batctl-default")'
+        description: 'Space-separated extra OpenWrt packages to include/remove (clear to build stock firmware)'
         required: false
-        default: ''
+        default: 'kmod-batman-adv batctl-default luci-proto-batman-adv usteer luci-app-usteer'
         type: string
       publish_release:
-        description: 'Create or update a GitHub Release with the built firmware (stock builds only; skipped when extra_packages is set)'
+        description: 'Create or update a GitHub Release with the built firmware (stock builds only; clear extra_packages to publish)'
         required: false
         default: false
         type: boolean
@@ -108,7 +108,7 @@ jobs:
           esac
 
           NORMALIZED_EXTRA=""
-          if [ -n "${INPUT_EXTRA_PACKAGES:-}" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_EXTRA_PACKAGES:-}" ]; then
             RAW_TOKENS=()
             IFS=$' \t\r\n' read -r -d '' -a RAW_TOKENS < <(printf '%s\0' "${INPUT_EXTRA_PACKAGES}") || true
             VALID_TOKENS=()
