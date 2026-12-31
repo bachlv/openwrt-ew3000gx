@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       openwrt_version:
-        description: 'OpenWrt git tag/branch to build ("latest" resolves the newest stable release tag)'
+        description: 'OpenWrt release version to build (e.g. 25.12.7, v25.12.7, or "latest")'
         required: true
         default: 'latest'
         type: string
@@ -23,7 +23,7 @@ on:
         default: false
         type: boolean
   schedule:
-    # Weekly check (Mondays 04:00 UTC): builds & publishes both boards only when a newer OpenWrt stable tag exists
+    # Weekly check (Mondays 04:00 UTC): builds & publishes both boards when a newer OpenWrt stable release is published
     - cron: '0 4 * * 1'
   push:
     branches:
@@ -41,17 +41,17 @@ concurrency:
 
 jobs:
   resolve:
-    name: Resolve OpenWrt release & target matrix
+    name: Resolve OpenWrt release & target
     runs-on: ubuntu-latest
     outputs:
+      openwrt_version: ${{ steps.resolve.outputs.openwrt_version }}
       openwrt_tag: ${{ steps.resolve.outputs.openwrt_tag }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
-      boards: ${{ steps.resolve.outputs.boards }}
       target_selection: ${{ steps.resolve.outputs.target_selection }}
       should_build: ${{ steps.resolve.outputs.should_build }}
       should_publish: ${{ steps.resolve.outputs.should_publish }}
     steps:
-      - name: Resolve OpenWrt target tag and board matrix
+      - name: Resolve OpenWrt release version and target
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,30 +63,36 @@ jobs:
 
           REQUESTED="${INPUT_VERSION:-latest}"
           if [ "$REQUESTED" = "latest" ] || [ -z "$REQUESTED" ]; then
-            TAG="$(git ls-remote --tags --refs https://github.com/openwrt/openwrt.git 'v[0-9]*.[0-9]*.[0-9]*' \
+            CANDIDATES="$(git ls-remote --tags --refs https://github.com/openwrt/openwrt.git 'v[0-9]*.[0-9]*.[0-9]*' \
               | awk -F/ '{print $NF}' \
               | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-              | sort -V \
-              | tail -n 1)"
-            if [ -z "$TAG" ]; then
-              echo "ERROR: Could not resolve latest stable OpenWrt release tag" >&2
+              | sort -Vr \
+              | head -n 10)"
+            VER=""
+            for cand in $CANDIDATES; do
+              cver="${cand#v}"
+              if curl -fsSLI --connect-timeout 15 \
+                "https://downloads.openwrt.org/releases/${cver}/targets/mediatek/filogic/sha256sums" >/dev/null 2>&1; then
+                VER="$cver"
+                break
+              fi
+            done
+            if [ -z "$VER" ]; then
+              echo "ERROR: Could not resolve latest published OpenWrt mediatek/filogic release" >&2
               exit 1
             fi
           else
-            TAG="$REQUESTED"
+            VER="${REQUESTED#v}"
+            if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "ERROR: Invalid openwrt_version '${REQUESTED}' (expected X.Y.Z, vX.Y.Z, or latest)" >&2
+              exit 1
+            fi
           fi
 
+          TAG="v${VER}"
           TARGET_SEL="${INPUT_TARGET:-all}"
           case "$TARGET_SEL" in
-            all)
-              BOARDS='["rg-ew3000gx","rg-ew3000gx-pro"]'
-              ;;
-            rg-ew3000gx)
-              BOARDS='["rg-ew3000gx"]'
-              ;;
-            rg-ew3000gx-pro)
-              BOARDS='["rg-ew3000gx-pro"]'
-              ;;
+            all|rg-ew3000gx|rg-ew3000gx-pro) ;;
             *)
               echo "ERROR: Unsupported target selection: ${TARGET_SEL}" >&2
               exit 1
@@ -94,7 +100,7 @@ jobs:
           esac
 
           RELEASE_TAG="openwrt-${TAG}"
-          echo "Resolved OpenWrt ref: ${TAG} (release tag: ${RELEASE_TAG}, boards: ${BOARDS})"
+          echo "Resolved OpenWrt release: ${VER} (tag: ${TAG}, release: ${RELEASE_TAG}, target: ${TARGET_SEL})"
 
           SHOULD_BUILD="true"
           SHOULD_PUBLISH="false"
@@ -116,217 +122,105 @@ jobs:
           fi
 
           {
+            echo "openwrt_version=${VER}"
             echo "openwrt_tag=${TAG}"
             echo "release_tag=${RELEASE_TAG}"
-            echo "boards=${BOARDS}"
             echo "target_selection=${TARGET_SEL}"
             echo "should_build=${SHOULD_BUILD}"
             echo "should_publish=${SHOULD_PUBLISH}"
           } >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.board }} (${{ needs.resolve.outputs.openwrt_tag }})
+    name: Build via ImageBuilder (${{ needs.resolve.outputs.openwrt_tag }}, ${{ needs.resolve.outputs.target_selection }})
     needs: resolve
     if: needs.resolve.outputs.should_build == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        board: ${{ fromJson(needs.resolve.outputs.boards) }}
     env:
-      BOARD: ${{ matrix.board }}
+      OPENWRT_VERSION: ${{ needs.resolve.outputs.openwrt_version }}
       OPENWRT_TAG: ${{ needs.resolve.outputs.openwrt_tag }}
-      RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
-      CCACHE_MAXSIZE: '2G'
+      TARGET_SEL: ${{ needs.resolve.outputs.target_selection }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free runner disk space
-        run: |
-          set -euo pipefail
-          df -h
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /usr/local/lib/android \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost
-          sudo docker image prune --all --force || true
-          df -h
-
-      - name: Install OpenWrt build dependencies
+      - name: Install ImageBuilder & DTB verification tools
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
-            gettext git libncurses-dev libssl-dev python3-setuptools rsync swig \
-            unzip zlib1g-dev file wget ccache zstd xz-utils u-boot-tools device-tree-compiler
+            build-essential gawk git file rsync unzip zstd xz-utils cpio patch \
+            squashfs-tools u-boot-tools device-tree-compiler python3 curl
 
-      - name: Clone OpenWrt (${{ needs.resolve.outputs.openwrt_tag }})
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch "${OPENWRT_TAG}" https://github.com/openwrt/openwrt.git openwrt
-          git -C openwrt log -1 --oneline
-
-      - name: Cache OpenWrt dl/ and .ccache/
+      - name: Cache official OpenWrt ImageBuilder downloads
         uses: actions/cache@v4
         with:
-          path: |
-            openwrt/dl
-            openwrt/.ccache
-          key: openwrt-${{ matrix.board }}-${{ needs.resolve.outputs.openwrt_tag }}-${{ hashFiles(format('configs/{0}.seed', matrix.board)) }}
-          restore-keys: |
-            openwrt-${{ matrix.board }}-${{ needs.resolve.outputs.openwrt_tag }}-
-            openwrt-${{ matrix.board }}-
-            openwrt-
+          path: work/downloads
+          key: openwrt-ib-dl-${{ needs.resolve.outputs.openwrt_version }}
 
-      - name: Update and install OpenWrt feeds
-        working-directory: openwrt
+      - name: Build and verify firmware with official OpenWrt ImageBuilder
         run: |
           set -euo pipefail
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          bash scripts/build-imagebuilder.sh \
+            --version "${OPENWRT_VERSION}" \
+            --board "${TARGET_SEL}" \
+            --work-dir work \
+            --out-dir release
 
-      - name: Apply Ruijie RG-EW3000GX / PRO board support
+      - name: Write job summary
         run: |
           set -euo pipefail
-          python3 scripts/apply-board.py openwrt --board all
-          git -C openwrt status -s
-
-      - name: Configure OpenWrt from configs/${{ matrix.board }}.seed
-        run: |
-          set -euo pipefail
-          SEED="configs/${BOARD}.seed"
-          if [ ! -f "$SEED" ]; then
-            echo "ERROR: Missing config seed: $SEED" >&2
-            exit 1
-          fi
-          cp "$SEED" openwrt/.config
-          make -C openwrt defconfig
-
-          # Strictly verify critical board, initramfs XZ, and Wi-Fi/LuCI config symbols
-          for sym in \
-            'CONFIG_TARGET_mediatek=y' \
-            'CONFIG_TARGET_mediatek_filogic=y' \
-            "CONFIG_TARGET_mediatek_filogic_DEVICE_ruijie_${BOARD}=y" \
-            'CONFIG_TARGET_ROOTFS_INITRAMFS=y' \
-            'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' \
-            'CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y' \
-            'CONFIG_PACKAGE_luci=y' \
-            'CONFIG_PACKAGE_luci-ssl=y' \
-            'CONFIG_PACKAGE_wpad-mbedtls=y' \
-            'CONFIG_PACKAGE_openssh-sftp-server=y' \
-            'CONFIG_PACKAGE_kmod-mt7915e=y' \
-            'CONFIG_PACKAGE_kmod-mt7981-firmware=y' \
-            'CONFIG_PACKAGE_mt7981-wo-firmware=y'; do
-            if ! grep -Fxq "$sym" openwrt/.config; then
-              echo "ERROR: Missing required .config option: $sym" >&2
-              exit 1
+          source release/build-metadata.env
+          {
+            echo "### OpenWrt ${OPENWRT_TAG} ImageBuilder Build Summary"
+            echo ""
+            echo "- **OpenWrt Release**: \`${OPENWRT_VERSION}\` (\`${OPENWRT_REV}\`)"
+            echo "- **Linux Kernel**: \`${LINUX_VERSION}\`"
+            echo "- **Official Kernel Vermagic**: \`${KERNEL_VERMAGIC}\` (\`apk add kmod-*\` compatible)"
+            echo "- **Target(s)**: \`${TARGET_SEL}\`"
+            echo ""
+            echo "#### SHA256SUMS"
+            echo '```'
+            if [ -f release/SHA256SUMS ]; then
+              cat release/SHA256SUMS
+            else
+              cat release/SHA256SUMS-*
             fi
-          done
-          echo "OK: Verified .config (target ruijie_${BOARD}, separate XZ initramfs -> CONFIG_RD_XZ=y, LuCI + TLS, mt7981 Wi-Fi)."
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Download source packages
-        working-directory: openwrt
-        run: |
-          set -euo pipefail
-          umask 022
-          make download -j8
-          find dl -size -1024c -exec ls -l {} \;
-
-      - name: Compile OpenWrt firmware
-        working-directory: openwrt
-        run: |
-          set -euo pipefail
-          umask 022
-          make -j"$(nproc)" || make -j1 V=s
-
-      - name: Verify built images, DTB hardware fixes, and CONFIG_RD_XZ=y
-        run: |
-          set -euo pipefail
-          OUT_DIR="openwrt/bin/targets/mediatek/filogic"
-          INITRAMFS="$(ls -1 "${OUT_DIR}"/*-ruijie_"${BOARD}"-initramfs-kernel.bin)"
-          SYSUPGRADE="$(ls -1 "${OUT_DIR}"/*-ruijie_"${BOARD}"-squashfs-sysupgrade.bin)"
-          MANIFEST="$(ls -1 "${OUT_DIR}"/*-ruijie_"${BOARD}".manifest)"
-
-          echo "Built images for ${BOARD}:"
-          ls -lh "$INITRAMFS" "$SYSUPGRADE" "$MANIFEST"
-
-          # 1. Verify FIT structure and board-specific default configuration name
-          dumpimage -l "$INITRAMFS" | tee /tmp/fit-initramfs.txt
-          if [ "$BOARD" = "rg-ew3000gx" ]; then
-            grep -q "Default Configuration: 'config@ruijie_ew3000gxi_gsw'" /tmp/fit-initramfs.txt
-          elif [ "$BOARD" = "rg-ew3000gx-pro" ]; then
-            grep -q "Default Configuration: 'config-1'" /tmp/fit-initramfs.txt
-          else
-            echo "ERROR: Unknown board: ${BOARD}" >&2
-            exit 1
-          fi
-          grep -q "Image 1 (initrd-1)" /tmp/fit-initramfs.txt
-
-          # 2. Verify CONFIG_RD_XZ=y is compiled into initramfs kernel-1 and initrd-1 is XZ
-          dumpimage -T flat_dt -p 0 -o /tmp/kernel.lzma "$INITRAMFS" >/dev/null
-          xz -dc --format=lzma /tmp/kernel.lzma > /tmp/kernel.img
-          if ! grep -aq "XZ-compressed data is corrupt" /tmp/kernel.img; then
-            echo "ERROR: initramfs kernel-1 does not appear to have CONFIG_RD_XZ=y" >&2
-            exit 1
-          fi
-          if ! grep -aq "mediatek,bmt-mtd-overridden-oobsize" /tmp/kernel.img; then
-            echo "ERROR: kernel-1 is missing mediatek,bmt-mtd-overridden-oobsize support" >&2
-            exit 1
-          fi
-
-          dumpimage -T flat_dt -p 1 -o /tmp/initrd.xz "$INITRAMFS" >/dev/null
-          MAGIC="$(od -An -tx1 -N6 /tmp/initrd.xz | tr -d ' \n')"
-          if [ "$MAGIC" != "fd377a585a00" ]; then
-            echo "ERROR: initrd-1 is not XZ-compressed (magic=${MAGIC})" >&2
-            exit 1
-          fi
-
-          # 3. Verify compiled DTB hardware fixes and sysupgrade metadata
-          dumpimage -T flat_dt -p 2 -o /tmp/initramfs.dtb "$INITRAMFS" >/dev/null
-          rm -rf /tmp/sysup && mkdir -p /tmp/sysup
-          tar -xf "$SYSUPGRADE" -C /tmp/sysup
-          grep -Fxq "BOARD=ruijie_${BOARD}" "/tmp/sysup/sysupgrade-ruijie_${BOARD}/CONTROL"
-          dumpimage -T flat_dt -p 1 -o /tmp/sysupgrade.dtb "/tmp/sysup/sysupgrade-ruijie_${BOARD}/kernel" >/dev/null
-          cmp -s /tmp/initramfs.dtb /tmp/sysupgrade.dtb
-
-          dtc -I dtb -O dts -o /tmp/decompiled.dts /tmp/initramfs.dtb 2>/dev/null
-          grep -Fq "compatible = \"ruijie,${BOARD}\0mediatek,mt7981\";" /tmp/decompiled.dts
-          grep -A 5 'switch@1f' /tmp/decompiled.dts | grep -Eq 'reset-gpios = <0x[0-9a-f]+ 0x27 0x0+>;'
-          grep -q 'mediatek,nmbm;' /tmp/decompiled.dts
-          grep -Eq 'mediatek,bmt-mtd-overridden-oobsize = <0x0*40>;' /tmp/decompiled.dts
-
-          if [ "$BOARD" = "rg-ew3000gx" ]; then
-            grep -A 3 'partition@580000' /tmp/decompiled.dts | grep -q 'label = "product_info";'
-            grep -A 3 'partition@680000' /tmp/decompiled.dts | grep -q 'label = "ubi";'
-            grep -A 3 'partition@680000' /tmp/decompiled.dts | grep -Eq 'reg = <0x0*680000 0x0*7180000>;'
-          elif [ "$BOARD" = "rg-ew3000gx-pro" ]; then
-            grep -A 3 'partition@580000' /tmp/decompiled.dts | grep -q 'label = "FIP2";'
-            grep -A 3 'partition@780000' /tmp/decompiled.dts | grep -q 'label = "product_info";'
-            grep -A 3 'partition@880000' /tmp/decompiled.dts | grep -q 'label = "ubi";'
-            grep -A 3 'partition@880000' /tmp/decompiled.dts | grep -Eq 'reg = <0x0*880000 0x0*2280000>;'
-            grep -A 3 'partition@2b00000' /tmp/decompiled.dts | grep -q 'label = "firmware2";'
-            grep -A 3 'partition@4d80000' /tmp/decompiled.dts | grep -q 'label = "backup";'
-          fi
-
-          echo "ALL POST-BUILD ASSERTS PASSED for ${BOARD} (CONFIG_RD_XZ=y, XZ initrd, GPIO 39 GBE_RESET, NMBM OOB=64, MTD layout exact, DTB byte-identical)."
-
-          # 4. Stage release files and generate per-board checksums
-          rm -rf release && mkdir -p release
-          cp "$INITRAMFS" "$SYSUPGRADE" "$MANIFEST" release/
-          (cd release && LC_ALL=C sha256sum *.bin *.manifest > "SHA256SUMS-${BOARD}")
-          (cd openwrt && ./scripts/getver.sh) > release/openwrt-rev.txt
-          cat "release/SHA256SUMS-${BOARD}"
-
-      - name: Upload firmware artifacts
+      - name: Upload RG-EW3000GX firmware artifact
+        if: needs.resolve.outputs.target_selection == 'all' || needs.resolve.outputs.target_selection == 'rg-ew3000gx'
         uses: actions/upload-artifact@v4
         with:
-          name: openwrt-${{ needs.resolve.outputs.openwrt_tag }}-ruijie-${{ matrix.board }}
-          path: release/*
+          name: openwrt-${{ needs.resolve.outputs.openwrt_tag }}-ruijie-rg-ew3000gx
+          path: |
+            release/*-ruijie_rg-ew3000gx-initramfs-kernel.bin
+            release/*-ruijie_rg-ew3000gx-squashfs-sysupgrade.bin
+            release/*-ruijie_rg-ew3000gx.manifest
+            release/SHA256SUMS-rg-ew3000gx
+            release/build-metadata.env
           retention-days: 30
+
+      - name: Upload RG-EW3000GX PRO firmware artifact
+        if: needs.resolve.outputs.target_selection == 'all' || needs.resolve.outputs.target_selection == 'rg-ew3000gx-pro'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ needs.resolve.outputs.openwrt_tag }}-ruijie-rg-ew3000gx-pro
+          path: |
+            release/*-ruijie_rg-ew3000gx-pro-initramfs-kernel.bin
+            release/*-ruijie_rg-ew3000gx-pro-squashfs-sysupgrade.bin
+            release/*-ruijie_rg-ew3000gx-pro.manifest
+            release/SHA256SUMS-rg-ew3000gx-pro
+            release/build-metadata.env
+          retention-days: 30
+
+      - name: Upload combined release bundle
+        if: needs.resolve.outputs.should_publish == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ needs.resolve.outputs.openwrt_tag }}-release-bundle
+          path: release/*
+          retention-days: 7
 
   release:
     name: Publish GitHub Release (${{ needs.resolve.outputs.release_tag }})
@@ -337,29 +231,25 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      OPENWRT_VERSION: ${{ needs.resolve.outputs.openwrt_version }}
       OPENWRT_TAG: ${{ needs.resolve.outputs.openwrt_tag }}
       RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
       TARGET_SEL: ${{ needs.resolve.outputs.target_selection }}
     steps:
-      - name: Download built firmware artifacts
+      - name: Download release bundle
         uses: actions/download-artifact@v4
         with:
-          pattern: openwrt-${{ needs.resolve.outputs.openwrt_tag }}-ruijie-*
-          path: artifacts
+          name: openwrt-${{ needs.resolve.outputs.openwrt_tag }}-release-bundle
+          path: release-assets
 
-      - name: Stage release assets and publish GitHub Release
+      - name: Publish GitHub Release
         run: |
           set -euo pipefail
 
-          mkdir -p release-assets
-          OPENWRT_REV="$(awk 'NR==1 {print; exit}' artifacts/*/openwrt-rev.txt)"
+          source release-assets/build-metadata.env
+          rm -f release-assets/build-metadata.env
 
-          for dir in artifacts/*; do
-            cp "$dir"/*.bin "$dir"/*.manifest "$dir"/SHA256SUMS-* release-assets/
-          done
-
-          if [ "$TARGET_SEL" = "all" ]; then
-            (cd release-assets && LC_ALL=C sha256sum *.bin *.manifest > SHA256SUMS)
+          if [ -f release-assets/SHA256SUMS ]; then
             CHECKSUM_BLOCK="$(cat release-assets/SHA256SUMS)"
           else
             CHECKSUM_BLOCK="$(cat release-assets/SHA256SUMS-*)"
@@ -369,7 +259,7 @@ jobs:
           cat > "$NOTES_FILE" <<EOF
           ## OpenWrt ${OPENWRT_TAG} for Ruijie Reyee RG-EW3000GX & RG-EW3000GX PRO
 
-          Built from official OpenWrt \`${OPENWRT_TAG}\` (\`${OPENWRT_REV}\`) using the board definitions in this repository.
+          Assembled with OpenWrt's **official prebuilt \`mediatek/filogic\` ImageBuilder** (\`${OPENWRT_VERSION}\`, \`${OPENWRT_REV}\`, Linux \`${LINUX_VERSION}\`) using the verified board DTS and base-files definitions in this repository.
 
           > **Compatibility Warning — Do NOT Cross-Flash!**
           > - **\`ruijie_rg-ew3000gx\`**: For the standard **RG-EW3000GX** (**single-FIP**, \`ubi @ 0x680000\`, size \`0x7180000\`, \`product_info @ 0x580000\`).
@@ -377,12 +267,12 @@ jobs:
           >
           > Verify your exact MTD partition table over UART before flashing. Flashing the wrong variant can brick your router.
 
-          ### Included Packages & Verified Hardware Fixes
-          - **Web UI & Wireless**: LuCI with HTTPS (\`luci\`, \`luci-ssl\`), full WPA3/802.11r/k/v (\`wpad-mbedtls\`), SFTP (\`openssh-sftp-server\`), open-source \`mt76\` (\`kmod-mt7915e\`, \`kmod-mt7981-firmware\`, \`mt7981-wo-firmware\`)
-          - **MT7531 Switch Reset Fix**: GPIO 39 (\`GBE_RESET\`) to avoid \`wifi_dbdc_pins\` GPIO 54 (\`WF_HB8\`) conflict
-          - **Winbond W25N01KV SPI-NAND NMBM Fix**: \`mediatek,nmbm\` + \`mediatek,bmt-mtd-overridden-oobsize = <64>\` for stock U-Boot NMBM compatibility
-          - **Separate XZ-Compressed Initramfs**: \`CONFIG_TARGET_INITRAMFS_COMPRESSION_XZ=y\` (kernel \`CONFIG_RD_XZ=y\`)
-          - **Kernel vermagic note**: Source-built releases have a build-specific kernel vermagic; out-of-tree \`kmod-*\` packages from upstream OpenWrt repositories require matching vermagic (add extra \`kmod-*\` packages to \`configs/*.seed\` and rebuild if needed).
+          ### Highlights & Verified Hardware Fixes
+          - **Official \`apk add kmod-*\` Compatibility**: Reuses OpenWrt's official prebuilt kernel (\`vermagic: ${KERNEL_VERMAGIC}\`) and official \`.apk\` packages so installing additional kernel modules from \`downloads.openwrt.org\` works out of the box.
+          - **Web UI & Wireless**: LuCI with HTTPS (\`luci\`, \`luci-ssl\`), full WPA3/802.11r/k/v (\`wpad-mbedtls\`), SFTP (\`openssh-sftp-server\`), open-source \`mt76\` (\`kmod-mt7915e\`, \`kmod-mt7981-firmware\`, \`mt7981-wo-firmware\`).
+          - **MT7531 Switch Reset Fix**: GPIO 39 (\`GBE_RESET\`) to avoid \`wifi_dbdc_pins\` GPIO 54 (\`WF_HB8\`) conflict.
+          - **Winbond W25N01KV SPI-NAND NMBM Fix**: \`mediatek,nmbm\` + \`mediatek,bmt-mtd-overridden-oobsize = <64>\` for stock U-Boot NMBM compatibility.
+          - **Separate XZ-Compressed Initramfs**: Official \`CONFIG_RD_XZ=y\` initramfs kernel + CRC32 XZ (\`dict=8MiB\`) ramdisk.
 
           ### SHA256SUMS
           \`\`\`

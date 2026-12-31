@@ -340,23 +340,44 @@ Because stock U-Boot in `FIP` is never modified, you can always repeat [Step 4](
 
 ## Automated Builds & Building Locally
 
-### GitHub Actions Workflow
+### GitHub Actions Workflow (Official OpenWrt ImageBuilder)
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) builds and verifies firmware for **both** `rg-ew3000gx` and `rg-ew3000gx-pro` against official stable OpenWrt releases (`openwrt-25.12` / latest `vX.Y.Z` tag):
+[`.github/workflows/build.yml`](.github/workflows/build.yml) runs [`scripts/build-imagebuilder.sh`](scripts/build-imagebuilder.sh) to build and verify firmware for **both** `rg-ew3000gx` and `rg-ew3000gx-pro` in **~2–3 minutes** using OpenWrt's **official prebuilt `mediatek/filogic` ImageBuilder**:
 
-- **Weekly schedule** (Mondays 04:00 UTC): resolves the newest stable OpenWrt release tag (excluding `-rc` pre-releases) and builds + publishes a unified GitHub Release (`openwrt-vXX.YY.Z`) for both models if that release does not exist yet.
-- **Manual run** (`workflow_dispatch`): choose `openwrt_version` (default `latest`, or e.g. `v25.12.7`), `target` (`all` [default], `rg-ew3000gx`, or `rg-ew3000gx-pro`), and `publish_release`.
-- **Push to `main`**: runs a parallel matrix verification build for both boards whenever `dts/`, `configs/`, `patches/`, `scripts/`, or the workflow change.
-- **Self-verifying CI**: each matrix job validates `dumpimage -l`, checks board-specific FIT config (`config@ruijie_ew3000gxi_gsw` vs `config-1`), asserts `CONFIG_RD_XZ=y` inside `kernel-1`, checks XZ magic bytes on `initrd-1`, verifies byte-identical DTBs between initramfs and sysupgrade, and decompiles the DTB to assert GPIO 39 `GBE_RESET`, NMBM 64-byte OOB, and every critical MTD partition offset/size.
-
-> [!NOTE]
-> **Kernel Vermagic Note**: Source-built firmware from GitHub Actions (or local full builds) has a build-specific kernel vermagic, so installing additional `kmod-*` packages from upstream `downloads.openwrt.org` will fail vermagic checks. Add extra `kmod-*` packages to [`configs/rg-ew3000gx.seed`](configs/rg-ew3000gx.seed) / [`configs/rg-ew3000gx-pro.seed`](configs/rg-ew3000gx-pro.seed) and rebuild. (For 100% upstream `kmod-*` repository vermagic compatibility, assemble the sysupgrade image using the official OpenWrt `mediatek/filogic` ImageBuilder with the compiled DTB and patched `base-files` overlay.)
+- **Official `apk add kmod-*` vermagic compatibility**: By reusing OpenWrt's official prebuilt `Image`, `Image-initramfs` (`CONFIG_RD_XZ=y`), and signed `.apk` packages while compiling only our board `.dts` → `.dtb` (`cpp` + `dtc`) and wiring board support files, prebuilt CI and Release images preserve the exact upstream kernel vermagic. Installing extra `kmod-*` packages directly from `downloads.openwrt.org` works out of the box with `apk add kmod-*`.
+- **Weekly schedule** (Mondays 04:00 UTC): resolves the newest published stable OpenWrt release (excluding `-rc` pre-releases) and builds + publishes a unified GitHub Release (`openwrt-vXX.YY.Z`) for both models if that release does not exist yet.
+- **Manual run** (`workflow_dispatch`): choose `openwrt_version` (default `latest`, or e.g. `25.12.7` / `v25.12.7`), `target` (`all` [default], `rg-ew3000gx`, or `rg-ew3000gx-pro`), and `publish_release`.
+- **Push to `main`**: runs a full verification build for both boards whenever `dts/`, `configs/`, `patches/`, `scripts/`, or the workflow change.
+- **Self-verifying CI**: validates `dumpimage -l` on both initramfs and sysupgrade FIT images, checks board-specific FIT configs (`config@ruijie_ew3000gxi_gsw` vs `config-1`), asserts `CONFIG_RD_XZ=y` and `mediatek,bmt-mtd-overridden-oobsize` inside `kernel-1`, checks XZ CRC32 (`dict=8MiB`) on `initrd-1`, verifies byte-identical DTBs between initramfs and sysupgrade, decompiles the DTB to assert GPIO 39 `GBE_RESET` (no GPIO 54 conflict), NMBM 64-byte OOB, and every MTD partition offset/size/label/read-only flag, verifies board scripts (`01_leds`, `02_network`, `11_fix_wifi_mac`, `platform.sh` with `CI_UBIPART="ubi"`) inside both squashfs and initrd rootfs, checks `CONTROL` / `fwtool` metadata, and verifies the official kernel vermagic and package manifest.
 
 ### Building Locally
 
+#### Option 1: Official OpenWrt ImageBuilder (Recommended — ~2–3 min, preserves `apk add kmod-*` vermagic)
+
+Prerequisites: a Linux `x86_64` host with `curl`, `tar`, `zstd`, `xz-utils`, `cpio`, `git`, `python3`, `patch`, `cpp`, `device-tree-compiler`, `u-boot-tools`, `squashfs-tools`, `make`, `rsync`, `file`, and `gawk`.
+
+```sh
+git clone https://github.com/bachlv/openwrt-ew3000gx.git
+cd openwrt-ew3000gx
+
+# Build & verify both models against the latest published OpenWrt release (or pass --version 25.12.7)
+bash scripts/build-imagebuilder.sh --version latest --board all
+
+# Or build a single variant:
+# bash scripts/build-imagebuilder.sh --version 25.12.7 --board rg-ew3000gx
+# bash scripts/build-imagebuilder.sh --version 25.12.7 --board rg-ew3000gx-pro
+```
+
+Verified outputs are written to `out/` (`*-initramfs-kernel.bin`, `*-squashfs-sysupgrade.bin`, `*.manifest`, and `SHA256SUMS*`).
+
+#### Option 2: Full-Source Compilation (for Custom Kernel Configs or Upstreaming)
+
 Prerequisites: a Linux `x86_64` host with standard [OpenWrt build dependencies](https://openwrt.org/docs/guide-developer/toolchain/install-buildsystem) and Python 3.
 
-#### Method A: Anchor-Based Apply Script (Recommended — works across `v25.12.7`, `openwrt-25.12`, and `main`)
+> [!NOTE]
+> Full-source builds produce a build-specific kernel vermagic, so upstream `kmod-*` packages from `downloads.openwrt.org` will not match. Add any extra `kmod-*` packages directly to [`configs/rg-ew3000gx.seed`](configs/rg-ew3000gx.seed) / [`configs/rg-ew3000gx-pro.seed`](configs/rg-ew3000gx-pro.seed) before compiling, or use Option 1 (ImageBuilder) above.
+
+##### Method A: Anchor-Based Apply Script (works across `v25.12.7`, `openwrt-25.12`, and `main`)
 
 ```sh
 git clone https://github.com/bachlv/openwrt-ew3000gx.git
@@ -383,7 +404,7 @@ make download -j8
 make -j"$(nproc)"
 ```
 
-#### Method B: Static Reference Patches (Pinned to OpenWrt `v25.12.7`)
+##### Method B: Static Reference Patches (Pinned to OpenWrt `v25.12.7`)
 
 Static unified diffs against official OpenWrt `v25.12.7` are also provided in [`patches/`](patches/) for auditing or direct `git apply`:
 
@@ -429,10 +450,10 @@ Key hardware-verified fixes shared across [`dts/`](dts/), [`scripts/apply-board.
 
 ```text
 .
-├── .github/workflows/build.yml                        # Matrix CI build, verification & release workflow
+├── .github/workflows/build.yml                        # ImageBuilder CI build, verification & release workflow
 ├── configs/
-│   ├── rg-ew3000gx.seed                               # OpenWrt config seed for RG-EW3000GX
-│   └── rg-ew3000gx-pro.seed                           # OpenWrt config seed for RG-EW3000GX PRO
+│   ├── rg-ew3000gx.seed                               # Full-source OpenWrt config seed for RG-EW3000GX
+│   └── rg-ew3000gx-pro.seed                           # Full-source OpenWrt config seed for RG-EW3000GX PRO
 ├── dts/
 │   ├── mt7981b-ruijie-rg-ew3000gx.dts                 # Verified DTS for RG-EW3000GX (single-FIP, ubi @ 0x680000)
 │   └── mt7981b-ruijie-rg-ew3000gx-pro.dts             # Verified DTS for RG-EW3000GX PRO (dual-FIP, ubi @ 0x880000)
@@ -441,7 +462,8 @@ Key hardware-verified fixes shared across [`dts/`](dts/), [`scripts/apply-board.
 │   ├── openwrt-25.12.7-ruijie-rg-ew3000gx-pro.patch   # Static reference patch for RG-EW3000GX PRO (OpenWrt v25.12.7)
 │   └── openwrt-25.12.7-ruijie-rg-ew3000gx-all.patch   # Combined static reference patch for both models (OpenWrt v25.12.7)
 ├── scripts/
-│   └── apply-board.py                                 # Resilient, idempotent OpenWrt board patcher (--board all|rg-ew3000gx|rg-ew3000gx-pro)
+│   ├── apply-board.py                                 # Resilient, idempotent OpenWrt board patcher (--board all|rg-ew3000gx|rg-ew3000gx-pro)
+│   └── build-imagebuilder.sh                          # Official OpenWrt ImageBuilder build & strict verification script
 ├── LICENSE                                            # GPL-2.0-only
 └── README.md                                          # Hardware specs, flashing & recovery guide, technical notes
 ```
